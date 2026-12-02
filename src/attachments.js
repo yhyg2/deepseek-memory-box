@@ -2,6 +2,8 @@ const MAX_PAGE_BYTES = 64 * MiB;
 const MAX_PAGE_FILE = 16 * MiB;
 const MAX_LOCAL_FILE = 256 * MiB;
 const FILE_SERVICE = 'https://files.deepseeksvc.com';
+const SERVICE_LINK = 'a[href^="' + FILE_SERVICE + '/api/file?"]';
+const TEMPORARY_FILE_STATUSES = new Set([408,429,500,502,503,504]);
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif|svg)$/i;
 // Icon elements used by DeepSeek's source list, inline citations and source summary.
 const CITATION_IMAGE = 'img.site_logo_img,.site_logo_back img,img.ds-markdown-cite-brand-icon-img,' +
@@ -22,8 +24,8 @@ function labelOf(node) {
   return label || plausibleName(node.textContent);
 }
 
-function shownResource(node, win) {
-  return !node.matches(CITATION_IMAGE) && !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && visible(node,win);
+function shownResource(node, isShown) {
+  return !node.matches(CITATION_IMAGE) && !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && isShown(node);
 }
 
 function fileServiceURL(value) {
@@ -86,10 +88,10 @@ function cardDownloads(card, file) {
   }));
 }
 
-function discoverAttachments(message, win, capture) {
+function discoverAttachments(message, isShown, capture) {
   const resources = [];
   const covered = new Set();
-  const cards = outermost([...message.querySelectorAll(FILE_CARD)]).filter(node => shownResource(node,win));
+  const cards = outermost([...message.querySelectorAll(FILE_CARD)]).filter(node => shownResource(node,isShown));
   const nativeCards = [...message.querySelectorAll(NATIVE_DOCUMENT + ',' + NATIVE_IMAGE)];
   function add(kind, name, element, link, card) {
     const nativeIndex = card ? nativeCards.indexOf(card) : -1;
@@ -117,30 +119,34 @@ function discoverAttachments(message, win, capture) {
     const imageWithoutSource = type === 'images' && nativeIndex >= 0 && !urls.length && !remote.length;
     const retryImage = type === 'images' && !remote.length && (loadingImage || imageWithoutSource) ? (card || image) : null;
     resources.push({kind:type, name:resourceName, element:image, urls, remote, retryImage, loadingImage, slot:resources.length,
+      ...(Number.isSafeInteger(file?.fileSize) && file.fileSize >= 0 ? {originalSize:file.fileSize} : {}),
       ...(nativeIndex >= 0 ? {nativeIndex} : {})});
   }
   for (const card of cards) {
     const anchor = card.matches('a[href]') ? card :
-      card.querySelector('a[download][href],a[href^="blob:"],a[href^="' + FILE_SERVICE + '/api/file?"]');
-    const img = card.querySelector('img');
+      [...card.querySelectorAll('a[download][href],a[href^="blob:"],' + SERVICE_LINK)].find(el => shownResource(el,isShown));
+    const img = card.matches('img') ? card : [...card.querySelectorAll('img')].find(el => shownResource(el,isShown));
     const officialName = card.querySelector('.e70accd6')?.textContent.trim() || '';
     const name = (officialName.length <= 155 && !/[\r\n/\\]/.test(officialName) && officialName) ||
       labelOf(card) || (anchor && labelOf(anchor)) || (img && labelOf(img)) || '';
     const kind = card.matches(NATIVE_IMAGE) || IMAGE_EXT.test(name) || (!name && img) ? 'images' : 'files';
-    const usableImage = kind === 'images' && img && shownResource(img,win) ? img : null;
+    const usableImage = kind === 'images' ? img : null;
     add(kind, name, usableImage, anchor?.href, card);
     covered.add(card);
   }
-  for (const node of message.querySelectorAll('a[download][href],a[href^="blob:"],img')) {
-    if (!shownResource(node,win) || node.closest(FILE_CARD) || [...covered].some(parent => parent.contains(node))) continue;
+  for (const node of message.querySelectorAll('a[download][href],a[href^="blob:"],' + SERVICE_LINK + ',img')) {
+    if (!shownResource(node,isShown) || node.closest(FILE_CARD) || [...covered].some(parent => parent.contains(node))) continue;
     if (node.tagName === 'IMG') {
       if (node.closest('.ds-icon,.ds-button,[role="button"],[class*="avatar"]')) continue;
       const label = labelOf(node);
       add('images', label, node, node.closest('a[href]')?.href);
     } else {
+      const service = fileServiceURL(node.href);
+      if (node.matches(SERVICE_LINK) && !service && !node.hasAttribute('download')) continue;
       const name = labelOf(node);
-      const img = node.querySelector('img');
-      const kind = IMAGE_EXT.test(name) || (!name && img) ? 'images' : 'files';
+      const img = [...node.querySelectorAll('img')].find(el => shownResource(el,isShown));
+      const preview = ['p','t'].includes(service?.searchParams.get('ty'));
+      const kind = IMAGE_EXT.test(name) || preview || (!name && img) ? 'images' : 'files';
       add(kind, name, kind === 'images' ? img : null, node.href);
       covered.add(node);
     }
@@ -162,8 +168,8 @@ function imageType(bytes) {
   return '';
 }
 
-function inspectAttachment(item, bytes, declared = '') {
-  if (!bytes.length) throw new ExportError('EMPTY_CONTENT');
+function inspectAttachment(item, bytes, declared = '', knownEmpty = false) {
+  if (!bytes.length && (!knownEmpty || item.kind === 'images')) throw new ExportError('EMPTY_CONTENT');
   if (item.kind === 'images') {
     const mime = imageType(bytes);
     if (!mime) throw new ExportError('INVALID_FILE');
@@ -270,6 +276,21 @@ function rejectErrorDocument(item, bytes, mime) {
   }
 }
 
+function fileResponseError(response) {
+  const status = response.status;
+  let code = 'FILE_REQUEST_FAILED';
+  if ([401,403,404,410].includes(status)) code = 'FILE_LINK_UNAVAILABLE';
+  if (TEMPORARY_FILE_STATUSES.has(status)) code = 'FILE_SERVICE_TEMPORARY';
+  const error = new ExportError(code);
+  if (status !== 200) error.httpStatus = status;
+  if (code === 'FILE_SERVICE_TEMPORARY') {
+    const header = response.headers.get('retry-after')?.trim();
+    const delay = header && (/^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now());
+    error.retryDelay = Number.isFinite(delay) ? Math.max(0,delay) : 500;
+  }
+  return error;
+}
+
 async function readOfficialFile(item, reference, win, signal) {
   const url = fileServiceURL(reference.url);
   if (!url) return null;
@@ -286,8 +307,8 @@ async function readOfficialFile(item, reference, win, signal) {
     const response = await win.fetch(url.href, {method:'GET', mode:'cors', credentials:'omit',
       referrerPolicy:'no-referrer', redirect:'follow', signal:controller.signal});
     if (response.status !== 200 || (response.url && !response.url.startsWith('https://'))) {
-      await response.body?.cancel?.();
-      throw new ExportError([401,403,404,410].includes(response.status) ? 'FILE_LINK_UNAVAILABLE' : 'FILE_REQUEST_FAILED');
+      await response.body?.cancel().catch(() => {});
+      throw fileResponseError(response);
     }
     let bytes;
     try { bytes = await readLimited(response,limit,controller.signal); }
@@ -300,7 +321,7 @@ async function readOfficialFile(item, reference, win, signal) {
     if (reference.expectedSize !== null && bytes.length !== reference.expectedSize) throw new ExportError('FILE_SIZE_MISMATCH');
     const declared = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (item.kind === 'files') rejectErrorDocument(item,bytes,declared);
-    const mime = inspectAttachment(item,bytes,declared);
+    const mime = inspectAttachment(item,bytes,declared,reference.expectedSize === 0);
     const source = item.kind === 'files' ? 'DeepSeek 文件服务' :
       reference.variant === 't' ? 'DeepSeek 缩略图' : 'DeepSeek 图片预览';
     return {bytes,mime,source};
@@ -315,20 +336,39 @@ async function readOfficialFile(item, reference, win, signal) {
   }
 }
 
-async function captureOfficialFile(item, sources, win, signal, checkPage) {
-  let issue = '';
-  for (const source of sources || []) {
+async function captureOfficialFile(item, sources, win, signal, checkPage, retryBudget) {
+  let failure = null;
+  let retry = null;
+  async function attempt(source, finalAttempt = false) {
     checkPage();
     try {
       const got = await readOfficialFile(item,source,win,signal);
       checkPage();
-      if (got) return got;
+      return got;
     } catch (error) {
       checkPage();
-      issue = errorCode(error);
+      const code = errorCode(error);
+      const status = Number.isInteger(error.httpStatus) ? {http_status:error.httpStatus} : {};
+      if (finalAttempt || failure?.error !== 'FILE_SERVICE_TEMPORARY' || code === 'FILE_SERVICE_TEMPORARY') {
+        failure = {error:code,...status};
+      }
+      if (!retry && code === 'FILE_SERVICE_TEMPORARY') retry = {source,delay:error.retryDelay};
+      return null;
     }
   }
-  return issue ? {error:issue} : null;
+  for (const source of sources || []) {
+    const got = await attempt(source);
+    if (got) return got;
+  }
+  // Let other preview variants succeed immediately. Retry one temporary
+  // response where the service permits a short retry.
+  if (retry && retryBudget.remaining > 0 && retry.delay <= 2000) {
+    retryBudget.remaining--;
+    await pause(retry.delay,signal);
+    const got = await attempt(retry.source,true);
+    if (got) return got;
+  }
+  return failure;
 }
 
 function resourceKey(record,item) {

@@ -1,4 +1,4 @@
-回忆匣 · DeepSeek 1.0.4
+回忆匣 · DeepSeek 1.0.5
 
 1. 解压本安装包。
 2. 在脚本猫或 Tampermonkey 中导入 deepseek-memory-box.user.js。升级时覆盖原脚本。

@@ -1,4 +1,4 @@
-const VERSION = '1.0.4';
+const VERSION = '1.0.5';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -52,6 +52,7 @@ const MESSAGES = {
   INVALID_FILE: '文件格式与附件类型不符。',
   LOCAL_AMBIGUOUS: '存在同名文件或同名附件，无法自动配对。',
   LOCAL_SIZE_MISMATCH: '本机文件读取的字节数与其声明大小不符。',
+  LOCAL_ORIGINAL_SIZE_MISMATCH: '本机同名文件的大小与网页登记的原件大小不符。',
   IMAGE_INACCESSIBLE: '页面没有可读取的图片字节。可尝试打开图片后手动保存，再补入原文件。',
   IMAGE_PREVIEW_PENDING: '重新检查后，图片预览仍在加载。',
   IMAGE_PREVIEW_MISSING: '当前页面没有给出可读取的图片预览地址。',
@@ -59,6 +60,7 @@ const MESSAGES = {
   IMAGE_PIXELS_BLOCKED: '浏览器限制了读取这张图片的像素。',
   NO_FILE_BYTES: '网页未提供可读取的原文件。可以从本机补入。',
   FILE_LINK_UNAVAILABLE: 'DeepSeek 文件链接已失效或不给予访问。可刷新对话后重试。',
+  FILE_SERVICE_TEMPORARY: 'DeepSeek 文件服务暂时限流或不可用。',
   FILE_REQUEST_FAILED: 'DeepSeek 文件读取失败，可能是跨域限制或网络异常。',
   FILE_READ_TIMEOUT: '从 DeepSeek 读取附件超时。',
   FILE_SIZE_MISMATCH: 'DeepSeek 返回的文件大小与网页显示的不符。',

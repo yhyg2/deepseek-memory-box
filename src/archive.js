@@ -7,11 +7,12 @@ async function localSupplement(item, localFiles, nameCount, signal) {
   if (!same.length) return null;
   if (same.length > 1 || nameCount.get(item.name) > 1) throw new ExportError('LOCAL_AMBIGUOUS');
   const file = same[0];
+  if (Number.isSafeInteger(item.originalSize) && file.size !== item.originalSize) throw new ExportError('LOCAL_ORIGINAL_SIZE_MISMATCH');
   if (file.size > MAX_LOCAL_FILE) throw new ExportError('FILE_TOO_LARGE');
   const bytes = new Uint8Array(await file.arrayBuffer());
   checkAbort(signal);
   if (bytes.length !== file.size) throw new ExportError('LOCAL_SIZE_MISMATCH');
-  return {bytes, mime:inspectAttachment(item,bytes,file.type), source:'本机补入', verified:false};
+  return {bytes, mime:inspectAttachment(item,bytes,file.type,file.size === 0), source:'本机补入', verified:false};
 }
 
 function assetMD(item) {
@@ -61,6 +62,7 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       guard();
       const cached = snapshot.cache.get(resourceKey(record,item));
       let got, reason = cached?.error || (item.kind === 'images' ? 'IMAGE_INACCESSIBLE' : 'NO_FILE_BYTES');
+      let remoteFailure;
       let localIssue = '';
       try { got = await localSupplement(item,localFiles,nameCount,signal); }
       catch (error) { guard(); localIssue = errorCode(error); }
@@ -69,7 +71,10 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       if (!got && snapshot.readRemote) {
         const remote = await snapshot.readRemote(record,item);
         if (remote?.bytes) got = remote;
-        else if (remote?.error) reason = remote.error;
+        else if (remote?.error) {
+          reason = remote.error;
+          remoteFailure = remote;
+        }
       }
       guard();
       if (!got && cached?.bytes) got = cached;
@@ -86,8 +91,10 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
         items.push({...info,status:'saved',path,mime:got.mime,size_bytes:got.bytes.length,sha256:digest,
           source:got.source,original_verified:false,...(localIssue ? {local_file_issue:localIssue} : {})});
       } else {
-        reason = localIssue || reason;
-        items.push({...info,status:'missing',error:reason,reason:explain(reason)});
+        if (!remoteFailure && localIssue) reason = localIssue;
+        items.push({...info,status:'missing',error:reason,reason:explain(reason),
+          ...(remoteFailure?.http_status ? {http_status:remoteFailure.http_status} : {}),
+          ...(localIssue && reason !== localIssue ? {local_file_issue:localIssue} : {})});
         failureCounts.set(reason,(failureCounts.get(reason) || 0) + 1);
       }
       progress({done:number,total:selected.length});

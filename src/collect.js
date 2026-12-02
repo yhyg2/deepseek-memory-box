@@ -39,6 +39,10 @@ function mergePage(state, records) {
       const key = resourceKey(record,item);
       const previous = resources.get(key);
       if (previous?.name && meta.name && previous.name !== meta.name) throw new ExportError('VIEW_CHANGED');
+      if (previous?.originalSize !== undefined) {
+        if (meta.originalSize !== undefined && previous.originalSize !== meta.originalSize) throw new ExportError('VIEW_CHANGED');
+        meta.originalSize = previous.originalSize;
+      }
       resources.set(key, {...meta,name:meta.name || previous?.name || ''});
     }
     state.records.set(record.key,{...record,resources:[...resources.values()]});
@@ -221,7 +225,9 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
     if (waitedImages.size) log?.add('重查延迟加载图片',{attachments:waitedImages.size});
   }
   const title = conversationTitle(doc,win,records);
-  const readRemote = (record,item) => captureOfficialFile(item,assetContext.downloads.get(resourceKey(record,item)),win,signal,checkPage);
+  const retryBudget = {remaining:12};
+  const readRemote = (record,item) =>
+    captureOfficialFile(item,assetContext.downloads.get(resourceKey(record,item)),win,signal,checkPage,retryBudget);
   return {title, records, cache:assetContext.cache, readRemote, coverage:{
     mode:scroller ? '网页滚动扫描' : '页面快照', reached_bottom:traversed, steps,
     max_unknown_in_view:unknown, has_virtual_list:initial.virtual, warnings:[...state.warnings]

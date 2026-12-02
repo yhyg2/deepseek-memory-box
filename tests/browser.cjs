@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
+const {createHash} = require('node:crypto');
 const {dependency,URL,IMAGE} = require('./fixture.cjs');
 const {chromium} = dependency('playwright');
 const JSZip = dependency('jszip');
@@ -70,6 +71,14 @@ function scripts() {
         body.textContent = i%2===0 ? '重复提问' : '第 ' + i + ' 条回答';
         message.append(body);
         if (i===1) {
+          const folded = document.createElement('details');
+          const summary = document.createElement('summary');
+          summary.textContent = '可见摘要';
+          folded.append(summary,'隐藏详情样本');
+          const hidden = document.createElement('span');
+          hidden.style.display = 'none';
+          hidden.textContent = '隐藏样式样本';
+          body.append(folded,hidden);
           for (const [wrapperClass,imgClass] of [
             ['site_logo_back','site_logo_img'],
             ['ds-markdown-cite-brand-icon','ds-markdown-cite-brand-icon-img'],
@@ -95,6 +104,7 @@ function scripts() {
           const img = document.createElement('img');
           img.src = 'data:image/png;base64,' + image;
           img.alt = '图片.png';
+          img.dataset.fileName = img.alt;
           img.width = img.height = 2;
           message.append(img);
         }
@@ -130,6 +140,12 @@ function scripts() {
           }
           group.append(card);
           message.insertBefore(group,body);
+        }
+        if (i===8) {
+          const link=document.createElement('a');
+          link.href=fileService+'/api/file?file_id=inline-doc&sig=FAKE_INLINE_LINK&ty=r';
+          link.textContent='正文文档.txt';
+          message.append(link);
         }
         row.append(message);
         rows.push(row);
@@ -180,6 +196,10 @@ async function launch() {
         const headers={'access-control-allow-origin':'https://chat.deepseek.com'};
         if (request.resourceType()==='fetch') fileReads.push({id,variant,headers:request.headers()});
         if (id==='browser-doc' && variant==='r') return route.fulfill({headers,contentType:'text/plain',body:documentContent});
+        if (id==='inline-doc' && variant==='r') {
+          if (fileReads.filter(read=>read.id===id).length===1) return route.fulfill({status:503,headers:{...headers,'retry-after':'0'}});
+          return route.fulfill({headers,contentType:'text/plain',body:'second try'});
+        }
         if (id==='browser-img' && variant==='p') return route.fulfill({headers,contentType:'image/png',body:Buffer.from(IMAGE,'base64')});
       }
       remote.push(request.url());
@@ -232,23 +252,36 @@ async function launch() {
     checks.push('picker before scan and all virtual rows in chronological order');
     assert(citationIconLoads>0);
     assert.deepEqual(report.attachment_failures_by_reason,{});
-    assert.equal(report.attachments_selected,5);
+    assert.equal(report.attachments_selected,6);
     assert.deepEqual(data.messages[1].attachments,[]);
     checks.push('cross-origin citation icons do not enter the attachment list');
+    assert.match(data.messages[1].text,/可见摘要/);
+    assert.doesNotMatch(JSON.stringify(data),/隐藏详情样本|隐藏样式样本/);
+    checks.push('collapsed details and CSS-hidden text stay out of the transcript');
     const saved=await json('附件清单.json');
     assert.deepEqual(saved.map(x=>[x.name,x.status,x.source]),[
       ['本机参考.txt','saved','本机补入'],['图片.png','saved','页面图片文件'],['生成.txt','saved','页面文件'],
-      ['网页文档.txt','saved','DeepSeek 文件服务'],['网页图片.png','saved','DeepSeek 图片预览']
+      ['网页文档.txt','saved','DeepSeek 文件服务'],['网页图片.png','saved','DeepSeek 图片预览'],['正文文档.txt','saved','DeepSeek 文件服务']
     ]);
     assert.equal(await zip.file(saved[0].path).async('string'),'Synthetic local document');
     assert.equal(await zip.file(saved[2].path).async('string'),'Synthetic document');
     assert.equal(await zip.file(saved[3].path).async('string'),documentContent);
     assert.deepEqual(await zip.file(saved[4].path).async('nodebuffer'),Buffer.from(IMAGE,'base64'));
-    assert.deepEqual(await page.evaluate(()=>window.demoFetches),['blob','file','file']);
-    assert.deepEqual(fileReads.map(({id,variant})=>[id,variant]),[['browser-doc','r'],['browser-img','p']]);
+    assert.equal(await zip.file(saved[5].path).async('string'),'second try');
+    assert.deepEqual(await page.evaluate(()=>window.demoFetches),['blob','file','file','file','file']);
+    assert.deepEqual(fileReads.map(({id,variant})=>[id,variant]),[['browser-doc','r'],['browser-img','p'],['inline-doc','r'],['inline-doc','r']]);
+    checks.push('ordinary DeepSeek file link recovered from a temporary service error');
     assert(fileReads.every(({headers})=>!headers.referer && !headers.authorization && !headers.cookie));
     assert.doesNotMatch(await zip.file('附件清单.json').async('string'),/FAKE_.*_LINK/);
     fs.writeFileSync(path.join(qa,'browser-fixture.zip'),bytes);
+    const hashes=(await json('文件校验.json')).files;
+    assert.deepEqual(hashes.map(h=>h.path).sort(),Object.keys(zip.files).filter(name=>name!=='文件校验.json').sort());
+    for (const item of [...hashes,...saved]) {
+      const data=await zip.file(item.path).async('nodebuffer');
+      assert.equal(data.length,item.size_bytes);
+      assert.equal(createHash('sha256').update(data).digest('hex'),item.sha256);
+    }
+    checks.push('every attachment and archive entry matches its size and SHA-256 manifest');
     checks.push('local supplement, embedded image and page blob file saved');
     checks.push('cross-origin DeepSeek image and native document saved from earlier virtual rows');
 

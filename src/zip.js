@@ -121,8 +121,8 @@ function memorySink(max=128*MiB) {
   let chunks=[],size=0,closed=false;
   return {
     async write(bytes){if(closed)throw new ExportError('CANNOT_SAVE');size+=bytes.length;if(size>max)throw new ExportError('MEMORY_LIMIT');chunks.push(bytes);},
-    async close(){closed=true;},async abort(){chunks=[];closed=true;},
-    blob(){if(!closed)throw new ExportError('CANNOT_SAVE');return new Blob(chunks,{type:'application/zip'});},
+    async close(){closed=true;},async abort(){chunks=null;closed=true;},
+    blob(){if(!closed || !chunks)throw new ExportError('CANNOT_SAVE');return new Blob(chunks,{type:'application/zip'});},
   };
 }
 

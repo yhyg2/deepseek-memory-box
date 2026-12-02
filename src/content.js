@@ -13,14 +13,22 @@ const UI_CHROME = 'script,style,template,noscript,button,textarea,input,select,s
 const STREAMING = '[data-is-streaming="true"],[aria-label="停止生成"],[aria-label="停止回答"],[aria-label="Stop generating"],[aria-label="Stop response"]';
 const FILE_NAME_PATTERN = /^[^\r\n/\\<>:"|?*]{1,140}\.[a-z0-9]{1,10}$/i;
 
-function visible(el, win) {
-  for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-    if (node.hidden || node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return false;
-    if (node.parentElement?.matches('details:not([open])') && node.tagName !== 'SUMMARY') return false;
-    const style = win.getComputedStyle(node);
-    if (style.display === 'none' || ['hidden','collapse'].includes(style.visibility)) return false;
+function visibilityCheck(win) {
+  const cache = new WeakMap();
+  function isShown(el) {
+    if (!el) return true;
+    if (cache.has(el)) return cache.get(el);
+    let shown = !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !el.hasAttribute('inert') &&
+      (!el.parentElement?.matches('details:not([open])') || el === el.parentElement.querySelector(':scope > summary')) &&
+      isShown(el.parentElement);
+    if (shown) {
+      const style = win.getComputedStyle(el);
+      shown = style.display !== 'none' && !['hidden','collapse'].includes(style.visibility);
+    }
+    cache.set(el,shown);
+    return shown;
   }
-  return true;
+  return isShown;
 }
 
 function outermost(nodes) {
@@ -83,11 +91,27 @@ function ignored(node, inThought = false) {
     || (!inThought && node.matches(THOUGHT));
 }
 
-function domText(node, inThought = false) {
+function renderedChildren(node) {
+  if (node.matches('details:not([open])')) return node.querySelectorAll(':scope > summary:first-of-type');
+  return node.childNodes;
+}
+
+function domText(node, inThought, isShown, preserveBlocks = false) {
   if (node.nodeType === 3) return node.nodeValue;
-  if (node.nodeType !== 1 || ignored(node, inThought) || node.tagName === 'IMG') return '';
+  if (node.nodeType !== 1 || ignored(node, inThought) || !isShown(node) || node.tagName === 'IMG') return '';
   if (node.tagName === 'BR') return '\n';
-  return [...node.childNodes].map(child => domText(child, inThought)).join('');
+  if (node.tagName === 'A' && fileServiceURL(node.href) && node.textContent.trim() === node.href) return '附件';
+  const parts = [];
+  let afterBlock = false;
+  for (const child of renderedChildren(node)) {
+    const part = domText(child,inThought,isShown,preserveBlocks);
+    if (!part) continue;
+    const block = preserveBlocks && child.nodeType === 1 && child.matches('div,p,li,pre,blockquote');
+    if ((block || afterBlock) && parts.length && !parts.at(-1).endsWith('\n') && !part.startsWith('\n')) parts.push('\n');
+    parts.push(part);
+    afterBlock = block;
+  }
+  return parts.join('');
 }
 
 function markdownText(text) {
@@ -95,10 +119,10 @@ function markdownText(text) {
     .replace(/([\\\x60*_\[\]])/g, '\\$1');
 }
 
-function markdownFromDOM(root, base, inThought = false) {
+function markdownFromDOM(root, base, isShown, inThought = false) {
   function visit(node) {
     if (node.nodeType === 3) return markdownText(node.nodeValue);
-    if (node.nodeType !== 1 || ignored(node, inThought)) return '';
+    if (node.nodeType !== 1 || ignored(node, inThought) || !isShown(node)) return '';
     const tag = node.tagName;
     if (tag === 'IMG' || (tag === 'A' && node.hasAttribute('download'))) return '';
     if (tag === 'BR') return '\n';
@@ -112,19 +136,19 @@ function markdownFromDOM(root, base, inThought = false) {
     if (tag === 'PRE') {
       const code = node.querySelector('code') || node;
       const lang = code.getAttribute('data-language') || (code.className || '').toString().match(/\blanguage-([\w+#-]+)/)?.[1] || '';
-      const text = domText(code, inThought);
+      const text = domText(code, inThought, isShown);
       return '\n\n' + fenced(text, /^[\w+#.-]{1,40}$/.test(lang) ? lang : '') + '\n\n';
     }
-    if (tag === 'CODE') return inlineCode(domText(node, inThought));
+    if (tag === 'CODE') return inlineCode(domText(node, inThought, isShown));
     if (tag === 'TABLE') {
-      const rows = [...node.querySelectorAll('tr')].map(row => [...row.cells].map(cell => visit(cell).trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
+      const rows = [...node.rows].filter(isShown).map(row => [...row.cells].filter(isShown).map(cell => visit(cell).trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
       const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
       const line = row => '| ' + Array.from({length:width}, (_, i) => row[i] || '').join(' | ') + ' |';
       const grid = rows.length && width ? [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n') : '';
       return grid ? '\n\n' + grid + '\n\n' : '';
     }
     if (tag === 'OL' || tag === 'UL') {
-      const entries = [...node.children].filter(li => li.tagName === 'LI');
+      const entries = [...node.children].filter(li => li.tagName === 'LI' && isShown(li));
       const start = Number(node.getAttribute('start')) || 1;
       const lines = entries.map((li, i) => {
         const bullet = tag === 'OL' ? String(start + i) + '. ' : '- ';
@@ -132,9 +156,10 @@ function markdownFromDOM(root, base, inThought = false) {
       });
       return '\n\n' + lines.join('\n') + '\n\n';
     }
-    const md = [...node.childNodes].map(visit).join('');
+    const md = [...renderedChildren(node)].map(visit).join('');
     if (/^H[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + md.trim() + '\n\n';
     if (tag === 'A') {
+      if (fileServiceURL(node.href)) return md.trim() === node.href ? '附件' : md;
       const url = cleanURL(node.getAttribute('href') || '', base);
       return url && node.hasAttribute('href') && md.trim() ? '[' + md.trim().replace(/\n/g,' ') + '](<' + url.replace(/[<>]/g, encodeURIComponent) + '>)' : md;
     }
@@ -164,9 +189,9 @@ function messageIdentity(node, scope, fallbackIds) {
   return {key:fallbackIds.get(node), index:null, stable:false};
 }
 
-function locatePage(doc, win) {
+function locatePage(doc, isShown) {
   const candidates = [...doc.querySelectorAll(ROOTS)].filter(node => (
-    !node.closest(AREA_EXCLUSIONS) && !node.closest(THOUGHT) && visible(node, win)
+    !node.closest(AREA_EXCLUSIONS) && !node.closest(THOUGHT) && isShown(node)
   ));
   function scopeChoices(selector) {
     const areas = [...new Set(candidates.map(node => node.closest(selector)).filter(Boolean))];
@@ -184,8 +209,8 @@ function locatePage(doc, win) {
   return {scope, nodes, virtual:Boolean(scope?.matches(VIRTUAL) || scope?.querySelector('[data-virtual-list-item-key]'))};
 }
 
-function conversationTitle(doc, win, records) {
-  const known = [...doc.querySelectorAll('[data-chat-title],[data-testid="chat-title"]')].find(el => visible(el, win));
+function conversationTitle(doc, win, records, isShown = visibilityCheck(win)) {
+  const known = [...doc.querySelectorAll('[data-chat-title],[data-testid="chat-title"]')].find(isShown);
   const current = [...doc.querySelectorAll('a[aria-current="page"][href]')].find(a => a.pathname === win.location.pathname);
   const title = known?.textContent.trim() || current?.textContent.trim() || doc.title
     .replace(/\s*[-–|]\s*DeepSeek(?:\s*[-–|].*)?$/i, '').trim();
@@ -194,7 +219,8 @@ function conversationTitle(doc, win, records) {
 }
 
 function extractPage(doc, win, settings = DEFAULTS, fallbackIds = new WeakMap()) {
-  const {scope, nodes, virtual} = locatePage(doc, win);
+  const isShown = visibilityCheck(win);
+  const {scope, nodes, virtual} = locatePage(doc, isShown);
   const identities = new Set(), records = [];
   let unknown = 0, hiddenThoughts = 0;
   for (const node of nodes) {
@@ -209,28 +235,28 @@ function extractPage(doc, win, settings = DEFAULTS, fallbackIds = new WeakMap())
       unknown++;
     }
     identities.add(identity.key);
-    const resources = discoverAttachments(node, win, settings.attachments);
+    const resources = discoverAttachments(node, isShown, settings.attachments);
     const thoughts = settings.reasoning && role === 'assistant' ? outermost([...node.querySelectorAll(THOUGHT)]) : [];
     const reasoning = [];
     for (const thought of thoughts) {
-      if (!visible(thought, win)) { hiddenThoughts++; continue; }
-      const md = markdownFromDOM(thought, win.location.href, true);
+      if (!isShown(thought)) { hiddenThoughts++; continue; }
+      const md = markdownFromDOM(thought, win.location.href, isShown, true);
       if (md) reasoning.push({md});
     }
     if (settings.reasoning && role === 'assistant' && node.querySelector('[aria-expanded="false"][class*="think"],.ds-think-header[aria-expanded="false"]')) hiddenThoughts++;
-    const userBody = node.matches('.fbb737a4') ? node : node.querySelector('.fbb737a4') || node;
-    const userText = role === 'user' ? domText(userBody) : '';
+    const userBody = node.matches('.fbb737a4') ? node : [...node.querySelectorAll('.fbb737a4')].find(isShown) || node;
+    const userText = role === 'user' ? domText(userBody,false,isShown,true) : '';
     const plain = userText.trim() ? userText : '';
     const md = role === 'user'
       ? (plain ? fenced(plain, 'text') : '')
-      : markdownFromDOM(node, win.location.href);
+      : markdownFromDOM(node, win.location.href, isShown);
     if (md || resources.length || reasoning.length) {
       records.push({...identity, node, role, plain, md, reasoning, resources});
     } else {
       unknown++;
     }
   }
-  return {scope, virtual, records, unknown, hiddenThoughts, title:conversationTitle(doc,win,records),
-    busy:Boolean(scope?.matches('[aria-busy="true"]') || [...(scope?.querySelectorAll('[aria-busy="true"],[role="progressbar"]') || [])].some(el => visible(el,win))),
-    streaming:[...doc.querySelectorAll(STREAMING)].some(el => !el.closest(AREA_EXCLUSIONS) && visible(el, win))};
+  return {scope, virtual, records, unknown, hiddenThoughts, title:conversationTitle(doc,win,records,isShown),
+    busy:Boolean(scope?.matches('[aria-busy="true"]') || [...(scope?.querySelectorAll('[aria-busy="true"],[role="progressbar"]') || [])].some(isShown)),
+    streaming:[...doc.querySelectorAll(STREAMING)].some(el => !el.closest(AREA_EXCLUSIONS) && isShown(el))};
 }

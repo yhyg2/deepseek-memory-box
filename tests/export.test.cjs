@@ -233,9 +233,40 @@ test('filters nonpreviewable and untrusted links, and diagnoses expired and trun
     };
   }});
   assert.deepEqual(hits,['expired','short']);
-  assert.deepEqual((await json('附件失败清单.json')).map(item=>item.error),
+  const failures=await json('附件失败清单.json');
+  assert.deepEqual(failures.map(item=>item.error),
     ['FILE_LINK_UNAVAILABLE','FILE_SIZE_MISMATCH','NO_FILE_BYTES','NO_FILE_BYTES','NO_FILE_BYTES']);
+  assert.equal(failures[0].http_status,410);
   assert.deepEqual(report.attachment_failures_by_reason,{FILE_LINK_UNAVAILABLE:1,FILE_SIZE_MISMATCH:1,NO_FILE_BYTES:3});
+});
+
+test('recovers a temporary file service response and records server status for unresolved responses',async()=>{
+  const hitCount=new Map();
+  const markup=nativePage(nativeDocument('temporary','重试.txt') + nativeDocument('busy','稍后.txt') +
+    nativeDocument('denied','无效.txt'));
+  const {report,json,zip}=await exportFixture({markup,setup(win){
+    setNativeFile(win,'temporary','重试.txt');
+    setNativeFile(win,'busy','稍后.txt');
+    setNativeFile(win,'denied','无效.txt');
+    win.fetch=async (address,init)=>{
+      const id=new globalThis.URL(address).searchParams.get('file_id');
+      assert.equal(init.credentials,'omit');
+      hitCount.set(id,(hitCount.get(id) || 0) + 1);
+      if (id==='denied') return new Response(null,{status:403});
+      if (id==='busy') return new Response(null,{status:429,headers:{'retry-after':'60'}});
+      return hitCount.get(id)===1
+        ? new Response(null,{status:503,headers:{'retry-after':'0'}})
+        : new Response('abc',{headers:{'content-type':'text/plain'}});
+    };
+  }});
+  assert.deepEqual(Object.fromEntries(hitCount),{temporary:2,busy:1,denied:1});
+  assert.deepEqual([report.attachments_saved,report.attachments_failed],[1,2]);
+  const [saved]=await json('附件清单.json');
+  assert.equal(await zip.file(saved.path).async('string'),'abc');
+  const failures=await json('附件失败清单.json');
+  assert.deepEqual(failures.map(item=>[item.error,item.http_status]),
+    [['FILE_SERVICE_TEMPORARY',429],['FILE_LINK_UNAVAILABLE',403]]);
+  assert.doesNotMatch(JSON.stringify(failures),/FAKE|file_id|https?:/);
 });
 
 test('aggregates attachment failures without losing diagnostics on long chats',async()=>{
@@ -308,4 +339,99 @@ test('rechecks a stable visible native image card after the preview appears',asy
   assert.equal(image.name,'加载完成.png');
   assert.deepEqual(await zip.file(image.path).async('uint8array'),png);
   assert((await json('日志诊断.json')).events.some(event=>event.event==='重查延迟加载图片' && event.attachments===1));
+});
+
+test('preserves user paragraphs and excludes collapsed or CSS-hidden message text',async()=>{
+  const markup='<style>.off{display:none}</style><main><div data-role="user"><div>第一段</div><div>第二段' +
+    '<span class="off">隐藏用户内容</span><br>换行</div></div><div data-role="assistant">' +
+    '<details><summary>摘要</summary>折叠原文<span>隐藏细节</span></details>' +
+    '<details open><summary>已展开</summary>展开内容</details>' +
+    '<table><tr><td>表头</td></tr><tr class="off"><td>隐藏表行</td></tr></table>' +
+    '<ul><li style="visibility:hidden">隐藏列表项</li><li>可见项</li></ul>' +
+    '<pre><code>code<span class="off">隐藏代码</span></code></pre></div></main>';
+  const {zip,json}=await exportFixture({markup});
+  const data=await json('对话数据.json');
+  assert.equal(data.messages[0].text,'第一段\n第二段\n换行');
+  const md=await zip.file('聊天记录.md').async('string');
+  for (const content of [md,JSON.stringify(data)]) {
+    assert.doesNotMatch(content,/折叠原文|隐藏/);
+    assert.match(content,/摘要/);
+    assert.match(content,/展开内容/);
+  }
+});
+
+test('collects images with file attributes on the img and ordinary links to the file service only',async()=>{
+  const link=fileService+'?file_id=linked&sig=SYNTHETIC_PRIVATE&ty=r';
+  const markup='<main><div data-role="assistant"><img data-file-name="独立.png" src="data:image/png;base64,'+IMAGE+'">' +
+    '<a href="'+link+'">笔记.txt</a><a href="'+fileService+'?unrelated=1">普通链接</a>' +
+    '<a href="https://outside.invalid/file?file_id=external">外部资料</a></div>' +
+    '<div data-role="user"><a href="'+link+'">'+link+'</a></div></main>';
+  const hits=[];
+  const {report,json,zip}=await exportFixture({markup,setup(win){
+    win.fetch=async address=>{hits.push(address);return new Response('合成文件');};
+  }});
+  assert.deepEqual(hits,[link,link]);
+  assert.deepEqual([report.attachments_selected,report.attachments_saved,report.unique_attachment_files],[3,3,2]);
+  const [image,document,again]=await json('附件清单.json');
+  assert.deepEqual(await zip.file(image.path).async('uint8array'),png);
+  assert.equal(document.path,again.path);
+  assert.equal(await zip.file(document.path).async('string'),'合成文件');
+  for (const entry of Object.values(zip.files).filter(entry=>!entry.name.startsWith('附件/'))) {
+    assert.doesNotMatch(await entry.async('string'),/SYNTHETIC_PRIVATE/);
+  }
+});
+
+test('uses web file sizes to reject a wrong same-name supplement and reports both errors if needed',async()=>{
+  const markup=nativePage(nativeDocument('recover','一.txt')+nativeDocument('expired','二.txt'));
+  function supplement(name) {return {name,size:4,type:'text/plain',arrayBuffer(){throw new Error('wrong-size candidate was read');}};}
+  const {json,zip}=await exportFixture({markup,localFiles:[supplement('一.txt'),supplement('二.txt')],setup(win){
+    setNativeFile(win,'recover','一.txt');
+    setNativeFile(win,'expired','二.txt');
+    win.fetch=async url=>url.includes('file_id=expired') ? new Response(null,{status:403}) : new Response('abc');
+  }});
+  const [saved,missing]=await json('附件清单.json');
+  assert.deepEqual([saved.source,await zip.file(saved.path).async('string'),saved.local_file_issue],
+    ['DeepSeek 文件服务','abc','LOCAL_ORIGINAL_SIZE_MISMATCH']);
+  assert.deepEqual([missing.error,missing.http_status,missing.local_file_issue],
+    ['FILE_LINK_UNAVAILABLE',403,'LOCAL_ORIGINAL_SIZE_MISMATCH']);
+});
+
+test('keeps confirmed zero-byte documents and diagnoses unexplained empty responses',async()=>{
+  const markup=nativePage(nativeDocument('zero','空白.txt')+'<a download="未知.txt" href="'+fileService+'?file_id=unknown">未知.txt</a>');
+  const {json,zip}=await exportFixture({markup,setup(win){
+    setNativeFile(win,'zero','空白.txt',{fileSize:0});
+    win.fetch=async()=>new Response('');
+  }});
+  const [empty,unknown]=await json('附件清单.json');
+  assert.equal(empty.size_bytes,0);
+  assert.equal((await zip.file(empty.path).async('nodebuffer')).length,0);
+  assert.equal(unknown.error,'EMPTY_CONTENT');
+});
+
+test('reports the final status after a temporary service response becomes a permanent failure',async()=>{
+  const markup=nativePage(nativeDocument('temporary','重试.txt'));
+  let count=0;
+  const {json}=await exportFixture({markup,setup(win){
+    setNativeFile(win,'temporary','重试.txt');
+    win.fetch=async()=>new Response(null,{status:++count===1 ? 503 : 410,headers:{'retry-after':'0'}});
+  }});
+  const [failed]=await json('附件失败清单.json');
+  assert.deepEqual([count,failed.error,failed.http_status],[2,'FILE_LINK_UNAVAILABLE',410]);
+});
+
+test('size limit or disk failure aborts a partial ZIP and never commits the destination',async()=>{
+  const d=dom(html), settings=options({attachments:false}), log=e.makeLogger();
+  try {
+    const snapshot=await e.collectConversation({doc:d.window.document,win:d.window,settings,log});
+    const limited=e.memorySink(80);
+    await assert.rejects(e.buildArchive({snapshot,settings,log,sink:limited}),{code:'MEMORY_LIMIT'});
+    assert.throws(()=>limited.blob(),{code:'CANNOT_SAVE'});
+    let aborted=false,closed=false,writes=0;
+    const disk=await e.fileSink({async createWritable(){return {
+      async write(){if (++writes===3) throw new DOMException('full','QuotaExceededError');},
+      async abort(){aborted=true;},async close(){closed=true;}
+    };}});
+    await assert.rejects(e.buildArchive({snapshot,settings,log,sink:disk}),{name:'QuotaExceededError'});
+    assert.deepEqual([writes,aborted,closed],[3,true,false]);
+  } finally {d.window.close();}
 });

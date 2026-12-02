@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         回忆匣 · DeepSeek
 // @namespace    memorybox.deepseek
-// @version      1.0.4
+// @version      1.0.5
 // @description  导出当前 DeepSeek 对话和附件为本地 ZIP，用于备份和上下文接续。
 // @match        https://chat.deepseek.com/*
 // @run-at       document-idle
@@ -16,7 +16,7 @@
 (() => {
 'use strict';
 
-const VERSION = '1.0.4';
+const VERSION = '1.0.5';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -70,6 +70,7 @@ const MESSAGES = {
   INVALID_FILE: '文件格式与附件类型不符。',
   LOCAL_AMBIGUOUS: '存在同名文件或同名附件，无法自动配对。',
   LOCAL_SIZE_MISMATCH: '本机文件读取的字节数与其声明大小不符。',
+  LOCAL_ORIGINAL_SIZE_MISMATCH: '本机同名文件的大小与网页登记的原件大小不符。',
   IMAGE_INACCESSIBLE: '页面没有可读取的图片字节。可尝试打开图片后手动保存，再补入原文件。',
   IMAGE_PREVIEW_PENDING: '重新检查后，图片预览仍在加载。',
   IMAGE_PREVIEW_MISSING: '当前页面没有给出可读取的图片预览地址。',
@@ -77,6 +78,7 @@ const MESSAGES = {
   IMAGE_PIXELS_BLOCKED: '浏览器限制了读取这张图片的像素。',
   NO_FILE_BYTES: '网页未提供可读取的原文件。可以从本机补入。',
   FILE_LINK_UNAVAILABLE: 'DeepSeek 文件链接已失效或不给予访问。可刷新对话后重试。',
+  FILE_SERVICE_TEMPORARY: 'DeepSeek 文件服务暂时限流或不可用。',
   FILE_REQUEST_FAILED: 'DeepSeek 文件读取失败，可能是跨域限制或网络异常。',
   FILE_READ_TIMEOUT: '从 DeepSeek 读取附件超时。',
   FILE_SIZE_MISMATCH: 'DeepSeek 返回的文件大小与网页显示的不符。',
@@ -242,8 +244,8 @@ function memorySink(max=128*MiB) {
   let chunks=[],size=0,closed=false;
   return {
     async write(bytes){if(closed)throw new ExportError('CANNOT_SAVE');size+=bytes.length;if(size>max)throw new ExportError('MEMORY_LIMIT');chunks.push(bytes);},
-    async close(){closed=true;},async abort(){chunks=[];closed=true;},
-    blob(){if(!closed)throw new ExportError('CANNOT_SAVE');return new Blob(chunks,{type:'application/zip'});},
+    async close(){closed=true;},async abort(){chunks=null;closed=true;},
+    blob(){if(!closed || !chunks)throw new ExportError('CANNOT_SAVE');return new Blob(chunks,{type:'application/zip'});},
   };
 }
 
@@ -279,14 +281,22 @@ const UI_CHROME = 'script,style,template,noscript,button,textarea,input,select,s
 const STREAMING = '[data-is-streaming="true"],[aria-label="停止生成"],[aria-label="停止回答"],[aria-label="Stop generating"],[aria-label="Stop response"]';
 const FILE_NAME_PATTERN = /^[^\r\n/\\<>:"|?*]{1,140}\.[a-z0-9]{1,10}$/i;
 
-function visible(el, win) {
-  for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
-    if (node.hidden || node.getAttribute('aria-hidden') === 'true' || node.hasAttribute('inert')) return false;
-    if (node.parentElement?.matches('details:not([open])') && node.tagName !== 'SUMMARY') return false;
-    const style = win.getComputedStyle(node);
-    if (style.display === 'none' || ['hidden','collapse'].includes(style.visibility)) return false;
+function visibilityCheck(win) {
+  const cache = new WeakMap();
+  function isShown(el) {
+    if (!el) return true;
+    if (cache.has(el)) return cache.get(el);
+    let shown = !el.hidden && el.getAttribute('aria-hidden') !== 'true' && !el.hasAttribute('inert') &&
+      (!el.parentElement?.matches('details:not([open])') || el === el.parentElement.querySelector(':scope > summary')) &&
+      isShown(el.parentElement);
+    if (shown) {
+      const style = win.getComputedStyle(el);
+      shown = style.display !== 'none' && !['hidden','collapse'].includes(style.visibility);
+    }
+    cache.set(el,shown);
+    return shown;
   }
-  return true;
+  return isShown;
 }
 
 function outermost(nodes) {
@@ -349,11 +359,27 @@ function ignored(node, inThought = false) {
     || (!inThought && node.matches(THOUGHT));
 }
 
-function domText(node, inThought = false) {
+function renderedChildren(node) {
+  if (node.matches('details:not([open])')) return node.querySelectorAll(':scope > summary:first-of-type');
+  return node.childNodes;
+}
+
+function domText(node, inThought, isShown, preserveBlocks = false) {
   if (node.nodeType === 3) return node.nodeValue;
-  if (node.nodeType !== 1 || ignored(node, inThought) || node.tagName === 'IMG') return '';
+  if (node.nodeType !== 1 || ignored(node, inThought) || !isShown(node) || node.tagName === 'IMG') return '';
   if (node.tagName === 'BR') return '\n';
-  return [...node.childNodes].map(child => domText(child, inThought)).join('');
+  if (node.tagName === 'A' && fileServiceURL(node.href) && node.textContent.trim() === node.href) return '附件';
+  const parts = [];
+  let afterBlock = false;
+  for (const child of renderedChildren(node)) {
+    const part = domText(child,inThought,isShown,preserveBlocks);
+    if (!part) continue;
+    const block = preserveBlocks && child.nodeType === 1 && child.matches('div,p,li,pre,blockquote');
+    if ((block || afterBlock) && parts.length && !parts.at(-1).endsWith('\n') && !part.startsWith('\n')) parts.push('\n');
+    parts.push(part);
+    afterBlock = block;
+  }
+  return parts.join('');
 }
 
 function markdownText(text) {
@@ -361,10 +387,10 @@ function markdownText(text) {
     .replace(/([\\\x60*_\[\]])/g, '\\$1');
 }
 
-function markdownFromDOM(root, base, inThought = false) {
+function markdownFromDOM(root, base, isShown, inThought = false) {
   function visit(node) {
     if (node.nodeType === 3) return markdownText(node.nodeValue);
-    if (node.nodeType !== 1 || ignored(node, inThought)) return '';
+    if (node.nodeType !== 1 || ignored(node, inThought) || !isShown(node)) return '';
     const tag = node.tagName;
     if (tag === 'IMG' || (tag === 'A' && node.hasAttribute('download'))) return '';
     if (tag === 'BR') return '\n';
@@ -378,19 +404,19 @@ function markdownFromDOM(root, base, inThought = false) {
     if (tag === 'PRE') {
       const code = node.querySelector('code') || node;
       const lang = code.getAttribute('data-language') || (code.className || '').toString().match(/\blanguage-([\w+#-]+)/)?.[1] || '';
-      const text = domText(code, inThought);
+      const text = domText(code, inThought, isShown);
       return '\n\n' + fenced(text, /^[\w+#.-]{1,40}$/.test(lang) ? lang : '') + '\n\n';
     }
-    if (tag === 'CODE') return inlineCode(domText(node, inThought));
+    if (tag === 'CODE') return inlineCode(domText(node, inThought, isShown));
     if (tag === 'TABLE') {
-      const rows = [...node.querySelectorAll('tr')].map(row => [...row.cells].map(cell => visit(cell).trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
+      const rows = [...node.rows].filter(isShown).map(row => [...row.cells].filter(isShown).map(cell => visit(cell).trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
       const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
       const line = row => '| ' + Array.from({length:width}, (_, i) => row[i] || '').join(' | ') + ' |';
       const grid = rows.length && width ? [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n') : '';
       return grid ? '\n\n' + grid + '\n\n' : '';
     }
     if (tag === 'OL' || tag === 'UL') {
-      const entries = [...node.children].filter(li => li.tagName === 'LI');
+      const entries = [...node.children].filter(li => li.tagName === 'LI' && isShown(li));
       const start = Number(node.getAttribute('start')) || 1;
       const lines = entries.map((li, i) => {
         const bullet = tag === 'OL' ? String(start + i) + '. ' : '- ';
@@ -398,9 +424,10 @@ function markdownFromDOM(root, base, inThought = false) {
       });
       return '\n\n' + lines.join('\n') + '\n\n';
     }
-    const md = [...node.childNodes].map(visit).join('');
+    const md = [...renderedChildren(node)].map(visit).join('');
     if (/^H[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + md.trim() + '\n\n';
     if (tag === 'A') {
+      if (fileServiceURL(node.href)) return md.trim() === node.href ? '附件' : md;
       const url = cleanURL(node.getAttribute('href') || '', base);
       return url && node.hasAttribute('href') && md.trim() ? '[' + md.trim().replace(/\n/g,' ') + '](<' + url.replace(/[<>]/g, encodeURIComponent) + '>)' : md;
     }
@@ -430,9 +457,9 @@ function messageIdentity(node, scope, fallbackIds) {
   return {key:fallbackIds.get(node), index:null, stable:false};
 }
 
-function locatePage(doc, win) {
+function locatePage(doc, isShown) {
   const candidates = [...doc.querySelectorAll(ROOTS)].filter(node => (
-    !node.closest(AREA_EXCLUSIONS) && !node.closest(THOUGHT) && visible(node, win)
+    !node.closest(AREA_EXCLUSIONS) && !node.closest(THOUGHT) && isShown(node)
   ));
   function scopeChoices(selector) {
     const areas = [...new Set(candidates.map(node => node.closest(selector)).filter(Boolean))];
@@ -450,8 +477,8 @@ function locatePage(doc, win) {
   return {scope, nodes, virtual:Boolean(scope?.matches(VIRTUAL) || scope?.querySelector('[data-virtual-list-item-key]'))};
 }
 
-function conversationTitle(doc, win, records) {
-  const known = [...doc.querySelectorAll('[data-chat-title],[data-testid="chat-title"]')].find(el => visible(el, win));
+function conversationTitle(doc, win, records, isShown = visibilityCheck(win)) {
+  const known = [...doc.querySelectorAll('[data-chat-title],[data-testid="chat-title"]')].find(isShown);
   const current = [...doc.querySelectorAll('a[aria-current="page"][href]')].find(a => a.pathname === win.location.pathname);
   const title = known?.textContent.trim() || current?.textContent.trim() || doc.title
     .replace(/\s*[-–|]\s*DeepSeek(?:\s*[-–|].*)?$/i, '').trim();
@@ -460,7 +487,8 @@ function conversationTitle(doc, win, records) {
 }
 
 function extractPage(doc, win, settings = DEFAULTS, fallbackIds = new WeakMap()) {
-  const {scope, nodes, virtual} = locatePage(doc, win);
+  const isShown = visibilityCheck(win);
+  const {scope, nodes, virtual} = locatePage(doc, isShown);
   const identities = new Set(), records = [];
   let unknown = 0, hiddenThoughts = 0;
   for (const node of nodes) {
@@ -475,36 +503,38 @@ function extractPage(doc, win, settings = DEFAULTS, fallbackIds = new WeakMap())
       unknown++;
     }
     identities.add(identity.key);
-    const resources = discoverAttachments(node, win, settings.attachments);
+    const resources = discoverAttachments(node, isShown, settings.attachments);
     const thoughts = settings.reasoning && role === 'assistant' ? outermost([...node.querySelectorAll(THOUGHT)]) : [];
     const reasoning = [];
     for (const thought of thoughts) {
-      if (!visible(thought, win)) { hiddenThoughts++; continue; }
-      const md = markdownFromDOM(thought, win.location.href, true);
+      if (!isShown(thought)) { hiddenThoughts++; continue; }
+      const md = markdownFromDOM(thought, win.location.href, isShown, true);
       if (md) reasoning.push({md});
     }
     if (settings.reasoning && role === 'assistant' && node.querySelector('[aria-expanded="false"][class*="think"],.ds-think-header[aria-expanded="false"]')) hiddenThoughts++;
-    const userBody = node.matches('.fbb737a4') ? node : node.querySelector('.fbb737a4') || node;
-    const userText = role === 'user' ? domText(userBody) : '';
+    const userBody = node.matches('.fbb737a4') ? node : [...node.querySelectorAll('.fbb737a4')].find(isShown) || node;
+    const userText = role === 'user' ? domText(userBody,false,isShown,true) : '';
     const plain = userText.trim() ? userText : '';
     const md = role === 'user'
       ? (plain ? fenced(plain, 'text') : '')
-      : markdownFromDOM(node, win.location.href);
+      : markdownFromDOM(node, win.location.href, isShown);
     if (md || resources.length || reasoning.length) {
       records.push({...identity, node, role, plain, md, reasoning, resources});
     } else {
       unknown++;
     }
   }
-  return {scope, virtual, records, unknown, hiddenThoughts, title:conversationTitle(doc,win,records),
-    busy:Boolean(scope?.matches('[aria-busy="true"]') || [...(scope?.querySelectorAll('[aria-busy="true"],[role="progressbar"]') || [])].some(el => visible(el,win))),
-    streaming:[...doc.querySelectorAll(STREAMING)].some(el => !el.closest(AREA_EXCLUSIONS) && visible(el, win))};
+  return {scope, virtual, records, unknown, hiddenThoughts, title:conversationTitle(doc,win,records,isShown),
+    busy:Boolean(scope?.matches('[aria-busy="true"]') || [...(scope?.querySelectorAll('[aria-busy="true"],[role="progressbar"]') || [])].some(isShown)),
+    streaming:[...doc.querySelectorAll(STREAMING)].some(el => !el.closest(AREA_EXCLUSIONS) && isShown(el))};
 }
 
 const MAX_PAGE_BYTES = 64 * MiB;
 const MAX_PAGE_FILE = 16 * MiB;
 const MAX_LOCAL_FILE = 256 * MiB;
 const FILE_SERVICE = 'https://files.deepseeksvc.com';
+const SERVICE_LINK = 'a[href^="' + FILE_SERVICE + '/api/file?"]';
+const TEMPORARY_FILE_STATUSES = new Set([408,429,500,502,503,504]);
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif|svg)$/i;
 // Icon elements used by DeepSeek's source list, inline citations and source summary.
 const CITATION_IMAGE = 'img.site_logo_img,.site_logo_back img,img.ds-markdown-cite-brand-icon-img,' +
@@ -525,8 +555,8 @@ function labelOf(node) {
   return label || plausibleName(node.textContent);
 }
 
-function shownResource(node, win) {
-  return !node.matches(CITATION_IMAGE) && !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && visible(node,win);
+function shownResource(node, isShown) {
+  return !node.matches(CITATION_IMAGE) && !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && isShown(node);
 }
 
 function fileServiceURL(value) {
@@ -589,10 +619,10 @@ function cardDownloads(card, file) {
   }));
 }
 
-function discoverAttachments(message, win, capture) {
+function discoverAttachments(message, isShown, capture) {
   const resources = [];
   const covered = new Set();
-  const cards = outermost([...message.querySelectorAll(FILE_CARD)]).filter(node => shownResource(node,win));
+  const cards = outermost([...message.querySelectorAll(FILE_CARD)]).filter(node => shownResource(node,isShown));
   const nativeCards = [...message.querySelectorAll(NATIVE_DOCUMENT + ',' + NATIVE_IMAGE)];
   function add(kind, name, element, link, card) {
     const nativeIndex = card ? nativeCards.indexOf(card) : -1;
@@ -620,30 +650,34 @@ function discoverAttachments(message, win, capture) {
     const imageWithoutSource = type === 'images' && nativeIndex >= 0 && !urls.length && !remote.length;
     const retryImage = type === 'images' && !remote.length && (loadingImage || imageWithoutSource) ? (card || image) : null;
     resources.push({kind:type, name:resourceName, element:image, urls, remote, retryImage, loadingImage, slot:resources.length,
+      ...(Number.isSafeInteger(file?.fileSize) && file.fileSize >= 0 ? {originalSize:file.fileSize} : {}),
       ...(nativeIndex >= 0 ? {nativeIndex} : {})});
   }
   for (const card of cards) {
     const anchor = card.matches('a[href]') ? card :
-      card.querySelector('a[download][href],a[href^="blob:"],a[href^="' + FILE_SERVICE + '/api/file?"]');
-    const img = card.querySelector('img');
+      [...card.querySelectorAll('a[download][href],a[href^="blob:"],' + SERVICE_LINK)].find(el => shownResource(el,isShown));
+    const img = card.matches('img') ? card : [...card.querySelectorAll('img')].find(el => shownResource(el,isShown));
     const officialName = card.querySelector('.e70accd6')?.textContent.trim() || '';
     const name = (officialName.length <= 155 && !/[\r\n/\\]/.test(officialName) && officialName) ||
       labelOf(card) || (anchor && labelOf(anchor)) || (img && labelOf(img)) || '';
     const kind = card.matches(NATIVE_IMAGE) || IMAGE_EXT.test(name) || (!name && img) ? 'images' : 'files';
-    const usableImage = kind === 'images' && img && shownResource(img,win) ? img : null;
+    const usableImage = kind === 'images' ? img : null;
     add(kind, name, usableImage, anchor?.href, card);
     covered.add(card);
   }
-  for (const node of message.querySelectorAll('a[download][href],a[href^="blob:"],img')) {
-    if (!shownResource(node,win) || node.closest(FILE_CARD) || [...covered].some(parent => parent.contains(node))) continue;
+  for (const node of message.querySelectorAll('a[download][href],a[href^="blob:"],' + SERVICE_LINK + ',img')) {
+    if (!shownResource(node,isShown) || node.closest(FILE_CARD) || [...covered].some(parent => parent.contains(node))) continue;
     if (node.tagName === 'IMG') {
       if (node.closest('.ds-icon,.ds-button,[role="button"],[class*="avatar"]')) continue;
       const label = labelOf(node);
       add('images', label, node, node.closest('a[href]')?.href);
     } else {
+      const service = fileServiceURL(node.href);
+      if (node.matches(SERVICE_LINK) && !service && !node.hasAttribute('download')) continue;
       const name = labelOf(node);
-      const img = node.querySelector('img');
-      const kind = IMAGE_EXT.test(name) || (!name && img) ? 'images' : 'files';
+      const img = [...node.querySelectorAll('img')].find(el => shownResource(el,isShown));
+      const preview = ['p','t'].includes(service?.searchParams.get('ty'));
+      const kind = IMAGE_EXT.test(name) || preview || (!name && img) ? 'images' : 'files';
       add(kind, name, kind === 'images' ? img : null, node.href);
       covered.add(node);
     }
@@ -665,8 +699,8 @@ function imageType(bytes) {
   return '';
 }
 
-function inspectAttachment(item, bytes, declared = '') {
-  if (!bytes.length) throw new ExportError('EMPTY_CONTENT');
+function inspectAttachment(item, bytes, declared = '', knownEmpty = false) {
+  if (!bytes.length && (!knownEmpty || item.kind === 'images')) throw new ExportError('EMPTY_CONTENT');
   if (item.kind === 'images') {
     const mime = imageType(bytes);
     if (!mime) throw new ExportError('INVALID_FILE');
@@ -773,6 +807,21 @@ function rejectErrorDocument(item, bytes, mime) {
   }
 }
 
+function fileResponseError(response) {
+  const status = response.status;
+  let code = 'FILE_REQUEST_FAILED';
+  if ([401,403,404,410].includes(status)) code = 'FILE_LINK_UNAVAILABLE';
+  if (TEMPORARY_FILE_STATUSES.has(status)) code = 'FILE_SERVICE_TEMPORARY';
+  const error = new ExportError(code);
+  if (status !== 200) error.httpStatus = status;
+  if (code === 'FILE_SERVICE_TEMPORARY') {
+    const header = response.headers.get('retry-after')?.trim();
+    const delay = header && (/^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now());
+    error.retryDelay = Number.isFinite(delay) ? Math.max(0,delay) : 500;
+  }
+  return error;
+}
+
 async function readOfficialFile(item, reference, win, signal) {
   const url = fileServiceURL(reference.url);
   if (!url) return null;
@@ -789,8 +838,8 @@ async function readOfficialFile(item, reference, win, signal) {
     const response = await win.fetch(url.href, {method:'GET', mode:'cors', credentials:'omit',
       referrerPolicy:'no-referrer', redirect:'follow', signal:controller.signal});
     if (response.status !== 200 || (response.url && !response.url.startsWith('https://'))) {
-      await response.body?.cancel?.();
-      throw new ExportError([401,403,404,410].includes(response.status) ? 'FILE_LINK_UNAVAILABLE' : 'FILE_REQUEST_FAILED');
+      await response.body?.cancel().catch(() => {});
+      throw fileResponseError(response);
     }
     let bytes;
     try { bytes = await readLimited(response,limit,controller.signal); }
@@ -803,7 +852,7 @@ async function readOfficialFile(item, reference, win, signal) {
     if (reference.expectedSize !== null && bytes.length !== reference.expectedSize) throw new ExportError('FILE_SIZE_MISMATCH');
     const declared = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     if (item.kind === 'files') rejectErrorDocument(item,bytes,declared);
-    const mime = inspectAttachment(item,bytes,declared);
+    const mime = inspectAttachment(item,bytes,declared,reference.expectedSize === 0);
     const source = item.kind === 'files' ? 'DeepSeek 文件服务' :
       reference.variant === 't' ? 'DeepSeek 缩略图' : 'DeepSeek 图片预览';
     return {bytes,mime,source};
@@ -818,20 +867,39 @@ async function readOfficialFile(item, reference, win, signal) {
   }
 }
 
-async function captureOfficialFile(item, sources, win, signal, checkPage) {
-  let issue = '';
-  for (const source of sources || []) {
+async function captureOfficialFile(item, sources, win, signal, checkPage, retryBudget) {
+  let failure = null;
+  let retry = null;
+  async function attempt(source, finalAttempt = false) {
     checkPage();
     try {
       const got = await readOfficialFile(item,source,win,signal);
       checkPage();
-      if (got) return got;
+      return got;
     } catch (error) {
       checkPage();
-      issue = errorCode(error);
+      const code = errorCode(error);
+      const status = Number.isInteger(error.httpStatus) ? {http_status:error.httpStatus} : {};
+      if (finalAttempt || failure?.error !== 'FILE_SERVICE_TEMPORARY' || code === 'FILE_SERVICE_TEMPORARY') {
+        failure = {error:code,...status};
+      }
+      if (!retry && code === 'FILE_SERVICE_TEMPORARY') retry = {source,delay:error.retryDelay};
+      return null;
     }
   }
-  return issue ? {error:issue} : null;
+  for (const source of sources || []) {
+    const got = await attempt(source);
+    if (got) return got;
+  }
+  // Let other preview variants succeed immediately. Retry one temporary
+  // response where the service permits a short retry.
+  if (retry && retryBudget.remaining > 0 && retry.delay <= 2000) {
+    retryBudget.remaining--;
+    await pause(retry.delay,signal);
+    const got = await attempt(retry.source,true);
+    if (got) return got;
+  }
+  return failure;
 }
 
 function resourceKey(record,item) {
@@ -917,6 +985,10 @@ function mergePage(state, records) {
       const key = resourceKey(record,item);
       const previous = resources.get(key);
       if (previous?.name && meta.name && previous.name !== meta.name) throw new ExportError('VIEW_CHANGED');
+      if (previous?.originalSize !== undefined) {
+        if (meta.originalSize !== undefined && previous.originalSize !== meta.originalSize) throw new ExportError('VIEW_CHANGED');
+        meta.originalSize = previous.originalSize;
+      }
       resources.set(key, {...meta,name:meta.name || previous?.name || ''});
     }
     state.records.set(record.key,{...record,resources:[...resources.values()]});
@@ -1099,7 +1171,9 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
     if (waitedImages.size) log?.add('重查延迟加载图片',{attachments:waitedImages.size});
   }
   const title = conversationTitle(doc,win,records);
-  const readRemote = (record,item) => captureOfficialFile(item,assetContext.downloads.get(resourceKey(record,item)),win,signal,checkPage);
+  const retryBudget = {remaining:12};
+  const readRemote = (record,item) =>
+    captureOfficialFile(item,assetContext.downloads.get(resourceKey(record,item)),win,signal,checkPage,retryBudget);
   return {title, records, cache:assetContext.cache, readRemote, coverage:{
     mode:scroller ? '网页滚动扫描' : '页面快照', reached_bottom:traversed, steps,
     max_unknown_in_view:unknown, has_virtual_list:initial.virtual, warnings:[...state.warnings]
@@ -1115,11 +1189,12 @@ async function localSupplement(item, localFiles, nameCount, signal) {
   if (!same.length) return null;
   if (same.length > 1 || nameCount.get(item.name) > 1) throw new ExportError('LOCAL_AMBIGUOUS');
   const file = same[0];
+  if (Number.isSafeInteger(item.originalSize) && file.size !== item.originalSize) throw new ExportError('LOCAL_ORIGINAL_SIZE_MISMATCH');
   if (file.size > MAX_LOCAL_FILE) throw new ExportError('FILE_TOO_LARGE');
   const bytes = new Uint8Array(await file.arrayBuffer());
   checkAbort(signal);
   if (bytes.length !== file.size) throw new ExportError('LOCAL_SIZE_MISMATCH');
-  return {bytes, mime:inspectAttachment(item,bytes,file.type), source:'本机补入', verified:false};
+  return {bytes, mime:inspectAttachment(item,bytes,file.type,file.size === 0), source:'本机补入', verified:false};
 }
 
 function assetMD(item) {
@@ -1169,6 +1244,7 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       guard();
       const cached = snapshot.cache.get(resourceKey(record,item));
       let got, reason = cached?.error || (item.kind === 'images' ? 'IMAGE_INACCESSIBLE' : 'NO_FILE_BYTES');
+      let remoteFailure;
       let localIssue = '';
       try { got = await localSupplement(item,localFiles,nameCount,signal); }
       catch (error) { guard(); localIssue = errorCode(error); }
@@ -1177,7 +1253,10 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       if (!got && snapshot.readRemote) {
         const remote = await snapshot.readRemote(record,item);
         if (remote?.bytes) got = remote;
-        else if (remote?.error) reason = remote.error;
+        else if (remote?.error) {
+          reason = remote.error;
+          remoteFailure = remote;
+        }
       }
       guard();
       if (!got && cached?.bytes) got = cached;
@@ -1194,8 +1273,10 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
         items.push({...info,status:'saved',path,mime:got.mime,size_bytes:got.bytes.length,sha256:digest,
           source:got.source,original_verified:false,...(localIssue ? {local_file_issue:localIssue} : {})});
       } else {
-        reason = localIssue || reason;
-        items.push({...info,status:'missing',error:reason,reason:explain(reason)});
+        if (!remoteFailure && localIssue) reason = localIssue;
+        items.push({...info,status:'missing',error:reason,reason:explain(reason),
+          ...(remoteFailure?.http_status ? {http_status:remoteFailure.http_status} : {}),
+          ...(localIssue && reason !== localIssue ? {local_file_issue:localIssue} : {})});
         failureCounts.set(reason,(failureCounts.get(reason) || 0) + 1);
       }
       progress({done:number,total:selected.length});
