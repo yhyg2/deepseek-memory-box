@@ -1,4 +1,4 @@
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';

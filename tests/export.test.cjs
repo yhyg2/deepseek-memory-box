@@ -83,6 +83,17 @@ test('a unique local original completes a missing file and records local provena
   assert.equal(file.original_verified,false);
 });
 
+test('preserves an unnamed inline image outside the source icon containers',async()=>{
+  const image='<img class="_06f9df9" alt="" src="data:image/png;base64,'+IMAGE+'">';
+  const markup='<main><div class="_4f9bf79" data-message-id="reply"><p>合成回复</p>' +
+    '<span class="b669c697">'+image+'</span><p>'+image+'</p></div></main>';
+  const {report,json,zip}=await exportFixture({markup});
+  assert.deepEqual([report.attachments_selected,report.attachments_saved,report.attachments_failed],[1,1,0]);
+  const [saved]=await json('附件清单.json');
+  assert.equal(saved.name,'未命名附件');
+  assert.deepEqual(await zip.file(saved.path).async('uint8array'),png);
+});
+
 test('rejects ambiguous local matches and obviously wrong PDF bytes',async()=>{
   const invalid = await exportFixture({localFiles:[local('项目规格.pdf','<html>oops</html>')]});
   assert.equal((await invalid.json('附件失败清单.json'))[0].error,'INVALID_FILE');

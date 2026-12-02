@@ -12,12 +12,14 @@ const remote = [];
 const checks = [];
 const messageCount = 30;
 const fileService = 'https://files.deepseeksvc.com';
+const citationIcon = 'https://synthetic-source.example/favicon.png';
 const documentContent = 'Synthetic DeepSeek document';
 const CSP = "default-src 'none'; script-src 'nonce-test'; style-src 'unsafe-inline'; img-src data: blob: " +
-  fileService + "; connect-src blob: " + fileService + "; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+  fileService + " " + new globalThis.URL(citationIcon).origin + "; connect-src blob: " + fileService +
+  "; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
 function scripts() {
-  const prelude = function setup(image,count,fileService,docText) {
+  const prelude = function setup(image,count,fileService,docText,citationIcon) {
     window.demoMenus = {};
     window.demoEvents = [];
     window.demoFetches = [];
@@ -67,6 +69,23 @@ function scripts() {
         body.className = i%2===0 ? 'fbb737a4' : 'ds-markdown ds-assistant-message-main-content';
         body.textContent = i%2===0 ? '重复提问' : '第 ' + i + ' 条回答';
         message.append(body);
+        if (i===1) {
+          for (const [wrapperClass,imgClass] of [
+            ['site_logo_back','site_logo_img'],
+            ['ds-markdown-cite-brand-icon','ds-markdown-cite-brand-icon-img'],
+            ['b669c697','_06f9df9']
+          ]) {
+            const wrapper = document.createElement('span');
+            wrapper.className = wrapperClass;
+            const icon = document.createElement('img');
+            icon.className = imgClass;
+            icon.src = citationIcon;
+            icon.alt = '';
+            icon.width = icon.height = 16;
+            wrapper.append(icon);
+            body.append(wrapper);
+          }
+        }
         if (i===0) {
           const label = document.createElement('div');
           label.dataset.fileName = '本机参考.txt';
@@ -121,7 +140,7 @@ function scripts() {
     scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
     render();
   };
-  return '(' + prelude.toString() + ')(...' + JSON.stringify([IMAGE,messageCount,fileService,documentContent]) + ');\n' + compiled;
+  return '(' + prelude.toString() + ')(...' + JSON.stringify([IMAGE,messageCount,fileService,documentContent,citationIcon]) + ');\n' + compiled;
 }
 
 const fixture = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>DeepSeek 合成对话</title></head><body>' +
@@ -134,7 +153,7 @@ async function launch() {
   if (process.env.SPARTICUZ_MODULE) {
     const mod = await import(pathToFileURL(process.env.SPARTICUZ_MODULE).href);
     options.executablePath = await mod.default.executablePath();
-    options.args = mod.default.args;
+    options.args = mod.default.args.filter(arg=>arg !== '--disable-web-security');
   } else if (process.env.CHROMIUM_EXECUTABLE) {
     options.executablePath = process.env.CHROMIUM_EXECUTABLE;
     options.args = ['--no-sandbox','--disable-dev-shm-usage'];
@@ -147,9 +166,14 @@ async function launch() {
   try {
     const context=await browser.newContext({viewport:{width:1150,height:800},acceptDownloads:true,serviceWorkers:'block'});
     const fileReads=[];
+    let citationIconLoads=0;
     await context.route('**/*',route=>{
       const request=route.request();
       if (request.url()===URL) return route.fulfill({status:200,contentType:'text/html; charset=utf-8',body:fixture,headers:{'content-security-policy':CSP}});
+      if (request.url()===citationIcon && request.resourceType()==='image') {
+        citationIconLoads++;
+        return route.fulfill({contentType:'image/png',body:Buffer.from(IMAGE,'base64')});
+      }
       const url=new globalThis.URL(request.url());
       if (url.origin===fileService && url.pathname==='/api/file') {
         const id=url.searchParams.get('file_id'), variant=url.searchParams.get('ty');
@@ -206,6 +230,11 @@ async function launch() {
     assert.equal(report.coverage.reached_bottom,true);
     assert.deepEqual(report.coverage.warnings,[]);
     checks.push('picker before scan and all virtual rows in chronological order');
+    assert(citationIconLoads>0);
+    assert.deepEqual(report.attachment_failures_by_reason,{});
+    assert.equal(report.attachments_selected,5);
+    assert.deepEqual(data.messages[1].attachments,[]);
+    checks.push('cross-origin citation icons do not enter the attachment list');
     const saved=await json('附件清单.json');
     assert.deepEqual(saved.map(x=>[x.name,x.status,x.source]),[
       ['本机参考.txt','saved','本机补入'],['图片.png','saved','页面图片文件'],['生成.txt','saved','页面文件'],

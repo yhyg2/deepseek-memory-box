@@ -3,6 +3,9 @@ const MAX_PAGE_FILE = 16 * MiB;
 const MAX_LOCAL_FILE = 256 * MiB;
 const FILE_SERVICE = 'https://files.deepseeksvc.com';
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif|svg)$/i;
+// Icon elements used by DeepSeek's source list, inline citations and source summary.
+const CITATION_IMAGE = 'img.site_logo_img,.site_logo_back img,img.ds-markdown-cite-brand-icon-img,' +
+  '.ds-markdown-cite-brand-icon img,.b669c697 > img._06f9df9';
 
 function plausibleName(value) {
   const name = String(value || '').trim();
@@ -20,7 +23,7 @@ function labelOf(node) {
 }
 
 function shownResource(node, win) {
-  return !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && visible(node,win);
+  return !node.matches(CITATION_IMAGE) && !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && visible(node,win);
 }
 
 function fileServiceURL(value) {

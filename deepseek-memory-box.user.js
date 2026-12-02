@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         回忆匣 · DeepSeek
 // @namespace    memorybox.deepseek
-// @version      1.0.3
+// @version      1.0.4
 // @description  导出当前 DeepSeek 对话和附件为本地 ZIP，用于备份和上下文接续。
 // @match        https://chat.deepseek.com/*
 // @run-at       document-idle
@@ -16,7 +16,7 @@
 (() => {
 'use strict';
 
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -506,6 +506,9 @@ const MAX_PAGE_FILE = 16 * MiB;
 const MAX_LOCAL_FILE = 256 * MiB;
 const FILE_SERVICE = 'https://files.deepseeksvc.com';
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif|svg)$/i;
+// Icon elements used by DeepSeek's source list, inline citations and source summary.
+const CITATION_IMAGE = 'img.site_logo_img,.site_logo_back img,img.ds-markdown-cite-brand-icon-img,' +
+  '.ds-markdown-cite-brand-icon img,.b669c697 > img._06f9df9';
 
 function plausibleName(value) {
   const name = String(value || '').trim();
@@ -523,7 +526,7 @@ function labelOf(node) {
 }
 
 function shownResource(node, win) {
-  return !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && visible(node,win);
+  return !node.matches(CITATION_IMAGE) && !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && visible(node,win);
 }
 
 function fileServiceURL(value) {
