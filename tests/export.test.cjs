@@ -254,3 +254,42 @@ test('cancels an in-flight attachment fetch and aborts the archive',async()=>{
     assert.deepEqual([aborted,closed],[true,false]);
   } finally { d.window.close(); }
 });
+
+test('reads the enabled native image card before its img mounts, including the thumbnail fallback',async()=>{
+  const hits=[];
+  const markup=nativePage('<div class="cc804671"><div id="pending" class="_3187ed9"></div></div>' +
+    '<div class="cc804671"><div id="blocked"></div></div>');
+  const {report,json}=await exportFixture({markup,setup(win){
+    setNativeFile(win,'pending','旧图.png',{isImage:true,auditResult:'unknown',
+      signedPath:'/api/file?file_id=pending&sig=PREVIEW_FIXTURE'});
+    setNativeFile(win,'blocked','未提供.png',{isImage:true,auditResult:'reject'});
+    win.fetch=async address=>{
+      const url=new globalThis.URL(address);
+      hits.push([url.searchParams.get('file_id'),url.searchParams.get('ty')]);
+      return url.searchParams.get('ty')==='p' ? new Response(null,{status:404}) : new Response(png);
+    };
+  }});
+  assert.deepEqual(hits,[['pending','p'],['pending','t']]);
+  assert.equal(report.attachments_saved,1);
+  assert.equal((await json('附件清单.json'))[0].name,'旧图.png');
+  assert.deepEqual(report.attachment_failures_by_reason,{IMAGE_PREVIEW_MISSING:1});
+});
+
+test('rechecks a stable visible native image card after the preview appears',async()=>{
+  const markup=nativePage('<div class="cc804671" id="lazy"><div class="_3187ed9"></div></div>');
+  const {report,json,zip}=await exportFixture({markup,setup(win){
+    const card=win.document.getElementById('lazy');
+    card.getBoundingClientRect=()=>({top:10,bottom:50,height:40});
+    win.setTimeout(()=>{
+      const image=win.document.createElement('img');
+      image.alt='加载完成.png';
+      image.src='data:image/png;base64,'+IMAGE;
+      card.replaceChildren(image);
+    },100);
+  }});
+  assert.deepEqual([report.attachments_selected,report.attachments_saved],[1,1]);
+  const [image]=await json('附件清单.json');
+  assert.equal(image.name,'加载完成.png');
+  assert.deepEqual(await zip.file(image.path).async('uint8array'),png);
+  assert((await json('日志诊断.json')).events.some(event=>event.event==='重查延迟加载图片' && event.attachments===1));
+});

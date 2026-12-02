@@ -35,7 +35,7 @@ function mergePage(state, records) {
     const old = state.records.get(record.key);
     const resources = new Map((old?.resources || []).map(item => [resourceKey(record,item),item]));
     for (const item of record.resources) {
-      const {urls, remote, element, ...meta} = item;
+      const {urls, remote, element, retryImage, loadingImage, ...meta} = item;
       const key = resourceKey(record,item);
       const previous = resources.get(key);
       if (previous?.name && meta.name && previous.name !== meta.name) throw new ExportError('VIEW_CHANGED');
@@ -93,9 +93,11 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
   const state = {records:new Map(),order:[],warnings:new Set()};
   const assetContext = {doc,win,settings,signal,checkPage,cache:new Map(),downloads:new Map(),cachedBytes:0};
   const started = Date.now();
+  const waitedImages = new Set();
+  let imageWaitBudget = 12000;
   let steps = 0, unknown = 0, hiddenThoughts = 0, traversed = false;
   function status(extra) { progress({messages:state.records.size,steps,...extra}); }
-  async function accept(page) {
+  async function recordPage(page) {
     // Serialize only records, not DOM handles.
     mergePage(state,page.records.map(({node,...record}) => record));
     if (page.unknown) state.warnings.add('发现无法识别或暂时没有内容的消息容器');
@@ -103,6 +105,30 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
     unknown = Math.max(unknown,page.unknown);
     hiddenThoughts = Math.max(hiddenThoughts,page.hiddenThoughts);
     await capturePageFiles(page,assetContext);
+  }
+  async function accept(page, scroller=null) {
+    await recordPage(page);
+    const wait = 450;
+    if (settings.attachments && imageWaitBudget >= wait && Date.now() - started + wait < maxTime) {
+      const top = scroller && scroller !== doc.scrollingElement ? scroller.getBoundingClientRect().top : 0;
+      const bottom = top + (scroller?.clientHeight || win.innerHeight);
+      const pending = page.records.flatMap(record => record.resources.flatMap(item => {
+        if (!item.retryImage) return [];
+        const key = resourceKey(record,item);
+        if (waitedImages.has(key) || assetContext.cache.get(key)?.bytes || assetContext.downloads.has(key)) return [];
+        const box = item.retryImage.getBoundingClientRect();
+        return box.height > 0 && box.bottom > top && box.top < bottom ? [key] : [];
+      }));
+      if (pending.length) {
+        for (const key of pending) waitedImages.add(key);
+        imageWaitBudget -= wait;
+        await pause(wait,signal);
+        const refreshed = snapshot();
+        const keys = new Set(page.records.map(record => record.key));
+        const records = refreshed.records.filter(record => keys.has(record.key));
+        if (refreshed.scope === page.scope && records.length) await recordPage({...refreshed,records});
+      }
+    }
     steps++;
     status();
   }
@@ -155,10 +181,10 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
         if (steps === 0 && scroller.scrollTop > 2) state.warnings.add('未能到达网页消息列表顶部');
         if (!page.records.every(r => r.stable)) {
           state.warnings.add('扫描期间部分消息缺少稳定标识');
-          if (!steps) await accept(page);
+          if (!steps) await accept(page,scroller);
           break;
         }
-        await accept(page);
+        await accept(page,scroller);
         const bottom = maxTop(), top = scroller.scrollTop;
         if (top >= bottom - 2) {
           traversed = true;
@@ -188,7 +214,12 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
   incompleteIndices(records,state.warnings);
   if (hiddenThoughts) state.warnings.add('部分思考内容在网页上处于折叠或未加载状态');
   log?.add('页面收集完成',{messages:records.length,steps,unknown,bytes:assetContext.cachedBytes});
-  if (settings.attachments) log?.add('识别到 DeepSeek 文件地址',{attachments:assetContext.downloads.size});
+  if (settings.attachments) {
+    const found = records.reduce((count,record) =>
+      count + record.resources.filter(item => assetContext.downloads.has(resourceKey(record,item))).length,0);
+    log?.add('识别到 DeepSeek 文件地址',{attachments:found});
+    if (waitedImages.size) log?.add('重查延迟加载图片',{attachments:waitedImages.size});
+  }
   const title = conversationTitle(doc,win,records);
   const readRemote = (record,item) => captureOfficialFile(item,assetContext.downloads.get(resourceKey(record,item)),win,signal,checkPage);
   return {title, records, cache:assetContext.cache, readRemote, coverage:{

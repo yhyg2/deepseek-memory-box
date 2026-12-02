@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         回忆匣 · DeepSeek
 // @namespace    memorybox.deepseek
-// @version      1.0.1
+// @version      1.0.2
 // @description  导出当前 DeepSeek 对话为本地 ZIP，支持离线阅读与上下文接续。
 // @match        https://chat.deepseek.com/*
 // @run-at       document-idle
@@ -16,7 +16,7 @@
 (() => {
 'use strict';
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -71,6 +71,10 @@ const MESSAGES = {
   LOCAL_AMBIGUOUS: '存在同名文件或同名附件，无法自动配对。',
   LOCAL_SIZE_MISMATCH: '本机文件读取的字节数与其声明大小不符。',
   IMAGE_INACCESSIBLE: '页面没有可读取的图片字节。可尝试打开图片后手动保存，再补入原文件。',
+  IMAGE_PREVIEW_PENDING: '重新检查后，图片预览仍在加载。',
+  IMAGE_PREVIEW_MISSING: '当前页面没有给出可读取的图片预览地址。',
+  IMAGE_ADDRESS_UNSUPPORTED: '网页图片地址不在受支持的 DeepSeek 文件服务范围内。',
+  IMAGE_PIXELS_BLOCKED: '浏览器限制了读取这张图片的像素。',
   NO_FILE_BYTES: '网页未提供可读取的原文件。可以从本机补入。',
   FILE_LINK_UNAVAILABLE: 'DeepSeek 文件链接已失效或不给予访问。可刷新对话后重试。',
   FILE_REQUEST_FAILED: 'DeepSeek 文件读取失败，可能是跨域限制或网络异常。',
@@ -561,31 +565,39 @@ function renderedCardFile(card, name) {
     for (let depth = 0; fiber && depth < 6; depth++, fiber = fiber.return) {
       const file = fiber.memoizedProps?.file;
       if (!file || typeof file.id !== 'string' || typeof file.fileName !== 'string' || typeof file.isImage !== 'boolean') continue;
-      if (name && file.fileName.trim() !== name) return null;
-      return file;
+      if (!name || file.fileName.trim() === name) return file;
     }
     return null;
   }
+  const onCard = node => node && (read(node) || read(node.querySelector('img,.e70accd6')) || read(node.firstElementChild));
   try {
-    const local = read(card);
+    const local = onCard(card);
     if (local || typeof unsafeWindow === 'undefined') return local;
     const selector = card.matches(NATIVE_DOCUMENT) ? NATIVE_DOCUMENT : NATIVE_IMAGE;
     const index = [...card.ownerDocument.querySelectorAll(selector)].indexOf(card);
-    return index < 0 ? null : read(unsafeWindow.document.querySelectorAll(selector)[index]);
+    return index < 0 ? null : onCard(unsafeWindow.document.querySelectorAll(selector)[index]);
   } catch { return null; }
 }
 
-function cardDownload(card, file) {
-  if (!file || file.status !== 'SUCCESS' || file.auditResult === 'reject' || file.fromShare) return null;
-  if (file.isImage ? file.auditResult !== 'pass' : card.tabIndex !== 0) return null;
-  if (typeof file.signedPath !== 'string') return null;
-  const address = file.signedPath.startsWith('/file?') ? FILE_SERVICE + '/api' + file.signedPath : file.signedPath;
+function cardDownloads(card, file) {
+  if (!file || file.status !== 'SUCCESS' || file.auditResult === 'reject' || file.fromShare) return [];
+  // The enabled native image renderer loads previews for successful, non-rejected images.
+  if (file.isImage ? !card.matches(NATIVE_IMAGE) && file.auditResult !== 'pass' : card.tabIndex !== 0) return [];
+  if (typeof file.signedPath !== 'string') return [];
+  let address = file.signedPath;
+  if (address.startsWith('/file?')) address = '/api' + address;
+  if (address.startsWith('/api/file?')) address = FILE_SERVICE + address;
   const url = fileServiceURL(address);
-  if (!url || url.searchParams.get('file_id') !== file.id.replace(/^file-/, '') || url.searchParams.has('ty')) return null;
+  if (!url || url.searchParams.get('file_id') !== file.id.replace(/^file-/, '')) return [];
   const image = file.isImage;
-  // Keep the signed query intact. DeepSeek uses p for an image preview and r for a document.
-  return {url:url.href + '&ty=' + (image ? 'p' : 'r'), variant:image ? 'p' : 'r',
-    expectedSize:!image && Number.isSafeInteger(file.fileSize) && file.fileSize >= 0 ? file.fileSize : null};
+  const variants = image ? ['p','t'] : ['r'];
+  const existing = url.searchParams.getAll('ty');
+  if (existing.length > 1 || (existing.length && !variants.includes(existing[0]))) return [];
+  const expectedSize = !image && Number.isSafeInteger(file.fileSize) && file.fileSize >= 0 ? file.fileSize : null;
+  // Preserve the signed query, using the same preview and thumbnail variants as the page.
+  return (existing.length ? existing : variants).map(variant => ({
+    url:existing.length ? url.href : url.href + '&ty=' + variant, variant, expectedSize
+  }));
 }
 
 function discoverAttachments(message, win, capture) {
@@ -607,16 +619,18 @@ function discoverAttachments(message, win, capture) {
       if (type === 'files' && variant && variant !== 'r') return [];
       return [{url:url.href, variant, expectedSize:null}];
     });
-    const download = file ? cardDownload(card,file) : null;
-    if (download) {
+    for (const download of cardDownloads(card,file)) {
       const existing = remote.find(entry => entry.url === download.url);
       if (existing) existing.expectedSize = download.expectedSize;
       else {
-        const thumbnail = remote.findIndex(entry => entry.variant === 't');
+        const thumbnail = remote.findIndex(entry => entry.variant === 't' && download.variant === 'p');
         remote.splice(thumbnail < 0 ? remote.length : thumbnail, 0, download);
       }
     }
-    resources.push({kind:type, name:resourceName, element:image, urls, remote, slot:resources.length,
+    const loadingImage = Boolean(image && urls.length && !image.complete || card?.querySelector('._3187ed9'));
+    const imageWithoutSource = type === 'images' && nativeIndex >= 0 && !urls.length && !remote.length;
+    const retryImage = type === 'images' && !remote.length && (loadingImage || imageWithoutSource) ? (card || image) : null;
+    resources.push({kind:type, name:resourceName, element:image, urls, remote, retryImage, loadingImage, slot:resources.length,
       ...(nativeIndex >= 0 ? {nativeIndex} : {})});
   }
   for (const card of cards) {
@@ -725,13 +739,19 @@ async function capturePixels(item, doc, signal, limit) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     return {bytes, mime:inspectAttachment(item,bytes), source:'页面像素副本', verified:false};
   } catch (error) {
-    if (error?.name === 'SecurityError') return null;
+    if (error?.name === 'SecurityError') throw new ExportError('IMAGE_PIXELS_BLOCKED');
     throw error;
   } finally { canvas.width = canvas.height = 1; }
 }
 
 async function captureAttachment(item, doc, win, signal, limit) {
-  let issue = item.kind === 'images' ? 'IMAGE_INACCESSIBLE' : 'NO_FILE_BYTES';
+  let issue = 'NO_FILE_BYTES';
+  if (item.kind === 'images') {
+    if (item.loadingImage) issue = 'IMAGE_PREVIEW_PENDING';
+    else if (!item.urls.length && !item.remote.length) issue = 'IMAGE_PREVIEW_MISSING';
+    else if (!item.remote.length && item.urls.some(url => /^https?:/i.test(url))) issue = 'IMAGE_ADDRESS_UNSUPPORTED';
+    else issue = 'IMAGE_INACCESSIBLE';
+  }
   for (const url of item.urls) {
     try {
       const got = url.startsWith('blob:') ? await readPageBlob(item,url,win,signal,limit)
@@ -904,7 +924,7 @@ function mergePage(state, records) {
     const old = state.records.get(record.key);
     const resources = new Map((old?.resources || []).map(item => [resourceKey(record,item),item]));
     for (const item of record.resources) {
-      const {urls, remote, element, ...meta} = item;
+      const {urls, remote, element, retryImage, loadingImage, ...meta} = item;
       const key = resourceKey(record,item);
       const previous = resources.get(key);
       if (previous?.name && meta.name && previous.name !== meta.name) throw new ExportError('VIEW_CHANGED');
@@ -962,9 +982,11 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
   const state = {records:new Map(),order:[],warnings:new Set()};
   const assetContext = {doc,win,settings,signal,checkPage,cache:new Map(),downloads:new Map(),cachedBytes:0};
   const started = Date.now();
+  const waitedImages = new Set();
+  let imageWaitBudget = 12000;
   let steps = 0, unknown = 0, hiddenThoughts = 0, traversed = false;
   function status(extra) { progress({messages:state.records.size,steps,...extra}); }
-  async function accept(page) {
+  async function recordPage(page) {
     // Serialize only records, not DOM handles.
     mergePage(state,page.records.map(({node,...record}) => record));
     if (page.unknown) state.warnings.add('发现无法识别或暂时没有内容的消息容器');
@@ -972,6 +994,30 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
     unknown = Math.max(unknown,page.unknown);
     hiddenThoughts = Math.max(hiddenThoughts,page.hiddenThoughts);
     await capturePageFiles(page,assetContext);
+  }
+  async function accept(page, scroller=null) {
+    await recordPage(page);
+    const wait = 450;
+    if (settings.attachments && imageWaitBudget >= wait && Date.now() - started + wait < maxTime) {
+      const top = scroller && scroller !== doc.scrollingElement ? scroller.getBoundingClientRect().top : 0;
+      const bottom = top + (scroller?.clientHeight || win.innerHeight);
+      const pending = page.records.flatMap(record => record.resources.flatMap(item => {
+        if (!item.retryImage) return [];
+        const key = resourceKey(record,item);
+        if (waitedImages.has(key) || assetContext.cache.get(key)?.bytes || assetContext.downloads.has(key)) return [];
+        const box = item.retryImage.getBoundingClientRect();
+        return box.height > 0 && box.bottom > top && box.top < bottom ? [key] : [];
+      }));
+      if (pending.length) {
+        for (const key of pending) waitedImages.add(key);
+        imageWaitBudget -= wait;
+        await pause(wait,signal);
+        const refreshed = snapshot();
+        const keys = new Set(page.records.map(record => record.key));
+        const records = refreshed.records.filter(record => keys.has(record.key));
+        if (refreshed.scope === page.scope && records.length) await recordPage({...refreshed,records});
+      }
+    }
     steps++;
     status();
   }
@@ -1024,10 +1070,10 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
         if (steps === 0 && scroller.scrollTop > 2) state.warnings.add('未能到达网页消息列表顶部');
         if (!page.records.every(r => r.stable)) {
           state.warnings.add('扫描期间部分消息缺少稳定标识');
-          if (!steps) await accept(page);
+          if (!steps) await accept(page,scroller);
           break;
         }
-        await accept(page);
+        await accept(page,scroller);
         const bottom = maxTop(), top = scroller.scrollTop;
         if (top >= bottom - 2) {
           traversed = true;
@@ -1057,7 +1103,12 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
   incompleteIndices(records,state.warnings);
   if (hiddenThoughts) state.warnings.add('部分思考内容在网页上处于折叠或未加载状态');
   log?.add('页面收集完成',{messages:records.length,steps,unknown,bytes:assetContext.cachedBytes});
-  if (settings.attachments) log?.add('识别到 DeepSeek 文件地址',{attachments:assetContext.downloads.size});
+  if (settings.attachments) {
+    const found = records.reduce((count,record) =>
+      count + record.resources.filter(item => assetContext.downloads.has(resourceKey(record,item))).length,0);
+    log?.add('识别到 DeepSeek 文件地址',{attachments:found});
+    if (waitedImages.size) log?.add('重查延迟加载图片',{attachments:waitedImages.size});
+  }
   const title = conversationTitle(doc,win,records);
   const readRemote = (record,item) => captureOfficialFile(item,assetContext.downloads.get(resourceKey(record,item)),win,signal,checkPage);
   return {title, records, cache:assetContext.cache, readRemote, coverage:{

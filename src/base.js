@@ -1,4 +1,4 @@
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -53,6 +53,10 @@ const MESSAGES = {
   LOCAL_AMBIGUOUS: '存在同名文件或同名附件，无法自动配对。',
   LOCAL_SIZE_MISMATCH: '本机文件读取的字节数与其声明大小不符。',
   IMAGE_INACCESSIBLE: '页面没有可读取的图片字节。可尝试打开图片后手动保存，再补入原文件。',
+  IMAGE_PREVIEW_PENDING: '重新检查后，图片预览仍在加载。',
+  IMAGE_PREVIEW_MISSING: '当前页面没有给出可读取的图片预览地址。',
+  IMAGE_ADDRESS_UNSUPPORTED: '网页图片地址不在受支持的 DeepSeek 文件服务范围内。',
+  IMAGE_PIXELS_BLOCKED: '浏览器限制了读取这张图片的像素。',
   NO_FILE_BYTES: '网页未提供可读取的原文件。可以从本机补入。',
   FILE_LINK_UNAVAILABLE: 'DeepSeek 文件链接已失效或不给予访问。可刷新对话后重试。',
   FILE_REQUEST_FAILED: 'DeepSeek 文件读取失败，可能是跨域限制或网络异常。',

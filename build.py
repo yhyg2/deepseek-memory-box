@@ -4,7 +4,7 @@ ROOT = Path(__file__).resolve().parent
 HEADER = """// ==UserScript==
 // @name         回忆匣 · DeepSeek
 // @namespace    memorybox.deepseek
-// @version      1.0.1
+// @version      1.0.2
 // @description  导出当前 DeepSeek 对话为本地 ZIP，支持离线阅读与上下文接续。
 // @match        https://chat.deepseek.com/*
 // @run-at       document-idle
