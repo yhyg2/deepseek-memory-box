@@ -20,29 +20,19 @@ function assetMD(item) {
   return '- [' + name + '](<' + relativeURL(item.path) + '>) · ' + item.source;
 }
 
-function assetHTML(item) {
-  const name = htmlEscape(item.name || '未命名附件');
-  if (!item.path) return '<div class="asset missing">' + name + ' · ' + htmlEscape(explain(item.error)) + '</div>';
-  const path = htmlEscape(relativeURL(item.path));
-  const image = item.kind === 'images' && RASTER.test(item.mime)
-    ? '<img src="' + path + '" alt="' + name + '" loading="lazy">' : '';
-  return '<div class="asset"><a href="' + path + '" download>' + name + '</a> · ' + htmlEscape(item.source) + image + '</div>';
-}
-
 function offlinePage(title, body) {
   return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src \'self\' file:; connect-src \'none\'; base-uri \'none\'; form-action \'none\'">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; connect-src \'none\'; base-uri \'none\'; form-action \'none\'">' +
     '<title>' + htmlEscape(title) + '</title><style>' +
-    ':root{color-scheme:light dark;font:16px/1.7 system-ui,sans-serif;color:#1d2939;background:#eef2f6}*{box-sizing:border-box}body{margin:0;padding:32px 16px}main{max-width:900px;margin:auto}h1,h2,p{overflow-wrap:anywhere}h1{line-height:1.28;margin:0 0 18px}h2{font-size:1rem;margin:0 0 8px}article,.card{padding:18px 22px;background:white;border:1px solid #d4e0e9;border-radius:12px;margin:14px 0;overflow-wrap:anywhere}.user{background:#e5f2ff}a{color:#1257a1}.prompt{white-space:pre-wrap}.math{font-family:monospace}pre{padding:12px;background:#f1f4f7;overflow:auto;line-height:1.4}code{font-family:ui-monospace,monospace}table{display:block;overflow:auto;border-collapse:collapse}td,th{padding:4px 8px;border:1px solid #b6c2cc}summary{cursor:pointer}details,.asset{border-top:1px solid #c8d6e0;padding-top:10px;margin-top:12px}.asset img{display:block;max-width:100%;max-height:680px;margin-top:8px}.missing{color:#88541b}.meta{font-size:.88rem;color:#57697e}@media(prefers-color-scheme:dark){:root{color:#e3edf8;background:#151c27}article,.card{background:#1e2a38;border-color:#37475b}.user{background:#233752}.meta{color:#b5c3d1}a{color:#9bc8ff}pre{background:#172330}.missing{color:#efb271}}' +
+    ':root{color-scheme:light dark;font:16px/1.7 system-ui,sans-serif;color:#1d2939;background:#eef2f6}body{margin:0;padding:32px 16px}main{max-width:900px;margin:auto;overflow-wrap:anywhere}h1{line-height:1.28;margin:0 0 18px}.card{padding:18px 22px;background:white;border:1px solid #d4e0e9;border-radius:12px;margin:14px 0}a{color:#1257a1}.meta{font-size:.88rem;color:#57697e}@media(prefers-color-scheme:dark){:root{color:#e3edf8;background:#151c27}.card{background:#1e2a38;border-color:#37475b}.meta{color:#b5c3d1}a{color:#9bc8ff}}' +
     '</style></head><body><main>' + body + '</main></body></html>';
 }
 
-function archiveIndex(report, settings) {
-  const links = [settings.html ? ['聊天记录.html','离线阅读'] : null,
-    ['聊天记录.md','Markdown'], ['对话数据.json','对话数据'],
+function archiveIndex(report) {
+  const links = [['聊天记录.md','聊天记录（Markdown）'], ['对话数据.json','对话数据'],
     ['附件失败清单.json','缺失附件'], ['附件待核实清单.json','附件来源待核实'], ['导出报告.json','导出报告']]
-    .filter(Boolean).map(([path,label]) => '<li><a href="' + relativeURL(path) + '">' + label + '</a></li>').join('');
+    .map(([path,label]) => '<li><a href="' + relativeURL(path) + '">' + label + '</a></li>').join('');
   const warnings = report.coverage.warnings.map(s => '<li>' + htmlEscape(s) + '</li>').join('');
   return offlinePage(report.title,'<p class="meta">回忆匣 · DeepSeek ' + VERSION + '</p><h1>' + htmlEscape(report.title) +
     '</h1><div class="card"><strong>' + report.messages + ' 条消息</strong> · 附件已保存 ' + report.attachments_saved +
@@ -127,22 +117,16 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       attachments_excluded:settings.attachments ? 0 : snapshot.records.reduce((count,record) => count + record.resources.length,0)
     };
     const md = ['# ' + markdownText(report.title.replace(/\n/g,' ')),scope];
-    const html = ['<p class="meta"><a href="' + relativeURL('打开我.html') + '">返回导出目录</a></p>',
-      '<h1>' + htmlEscape(report.title) + '</h1>', '<p class="meta">' + htmlEscape(scope) + '</p>'];
     snapshot.records.forEach((record,index) => {
       const number = index + 1, label = titleOfRole(record.role) + ' · ' + number;
       const assets = groups.get(number) || [];
       md.push('## ' + label, record.md);
       if (settings.reasoning && record.reasoning.length) md.push('### 网页可见的思考内容',record.reasoning.map(r => r.md).join('\n\n'));
       if (assets.length) md.push(assets.map(assetMD).join('\n'));
-      html.push('<article class="' + record.role + '"><h2>' + label + '</h2>' + record.html);
-      if (settings.reasoning && record.reasoning.length) html.push('<details><summary>网页可见的思考内容</summary>' + record.reasoning.map(r => r.html).join('') + '</details>');
-      html.push(assets.map(assetHTML).join('') + '</article>');
     });
     await add('聊天记录.md',md.filter(Boolean).join('\n\n') + '\n');
     await add('对话数据.json',jsonText({format:'deepseek-memory-box-dom-v1',title:report.title,coverage:report.coverage,messages}));
-    if (settings.html) await add('聊天记录.html',offlinePage(report.title,html.join('')));
-    await add('打开我.html',archiveIndex(report,settings));
+    await add('打开我.html',archiveIndex(report));
     await add('附件清单.json',jsonText(items));
     await add('附件失败清单.json',jsonText(failures));
     await add('附件待核实清单.json',jsonText(pending));

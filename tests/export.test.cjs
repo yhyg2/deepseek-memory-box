@@ -64,8 +64,11 @@ test('exports independent readable files, only local images, dedupes identical b
   assert.match(md,/用户 · 1[\s\S]+DeepSeek · 2[\s\S]+用户 · 3[\s\S]+DeepSeek · 4/);
   assert.match(md,/网页可见的思考内容/);
   assert(!md.includes('隐藏思考'));
-  const html = await zip.file('聊天记录.html').async('string');
+  assert(!md.includes('SYNTHETIC_SECRET'));
+  assert.equal(zip.file('聊天记录.html'),null);
+  const html = await zip.file('打开我.html').async('string');
   assert(html.includes("connect-src 'none'"));
+  assert(html.includes(encodeURIComponent('聊天记录.md')));
   assert(!/SYNTHETIC_SECRET|<script\b|src="https?:|href="https?:/.test(html));
   assert.deepEqual(await zip.file(items[1].path).async('uint8array'),png);
   assert(!JSON.stringify(await json('日志诊断.json')).match(/项目规格|合成对话|synthetic-demo|SYNTHETIC_SECRET/));
@@ -90,8 +93,10 @@ test('rejects ambiguous local matches and obviously wrong PDF bytes',async()=>{
   assert.deepEqual((await sameName.json('附件失败清单.json')).map(x=>x.error),['LOCAL_AMBIGUOUS','LOCAL_AMBIGUOUS']);
 });
 
-test('respect switches for reasoning, attachments, and offline transcript',async()=>{
-  const {report,zip,json} = await exportFixture({settings:options({html:false,reasoning:false,attachments:false})});
+test('respects reasoning and attachment switches and ignores a legacy HTML preference',async()=>{
+  const settings=options({html:true,reasoning:false,attachments:false});
+  assert(!Object.hasOwn(settings,'html'));
+  const {report,zip,json} = await exportFixture({settings});
   assert.equal(report.attachments_selected,0);
   assert.equal(report.attachments_excluded,3);
   assert.equal(zip.file('聊天记录.html'),null);
@@ -194,7 +199,7 @@ test('exports native preview files and images, omitting signed links from export
     ['笔记.txt','DeepSeek 文件服务',false],['参考.png','DeepSeek 缩略图',false]]);
   assert.equal(await zip.file(results[0].path).async('string'),'保');
   assert.deepEqual(await zip.file(results[1].path).async('uint8array'),png);
-  for (const path of ['聊天记录.md','聊天记录.html','附件清单.json','对话数据.json','导出报告.json','日志诊断.json']) {
+  for (const path of ['聊天记录.md','打开我.html','附件清单.json','对话数据.json','导出报告.json','日志诊断.json']) {
     assert.doesNotMatch(await zip.file(path).async('string'),/FAKE|file_id|native-doc|native-img/);
   }
 });

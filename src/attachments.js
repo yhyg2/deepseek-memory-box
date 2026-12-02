@@ -3,7 +3,6 @@ const MAX_PAGE_FILE = 16 * MiB;
 const MAX_LOCAL_FILE = 256 * MiB;
 const FILE_SERVICE = 'https://files.deepseeksvc.com';
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif|svg)$/i;
-const RASTER = /^image\/(?:png|jpeg|webp|gif|avif|bmp)$/;
 
 function plausibleName(value) {
   const name = String(value || '').trim();

@@ -75,7 +75,7 @@ function mount(doc, win) {
   const fieldset = el('fieldset');
   const checks = {};
   for (const [key,text] of [
-    ['scan','自动扫描长对话'],['html','包含 HTML 离线阅读页'],
+    ['scan','自动扫描长对话'],
     ['reasoning','包含已展开的思考内容'],['attachments','保存可读取的图片与文件']
   ]) {
     const label = el('label');

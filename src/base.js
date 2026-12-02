@@ -1,4 +1,4 @@
-const VERSION = '1.0.2';
+const VERSION = '1.0.3';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -10,12 +10,12 @@ const htmlEscape = text => String(text).replace(/[&<>"']/g, ch => (
 ));
 
 const DEFAULTS = Object.freeze({
-  scan: true, html: true, reasoning: false, attachments: true, destination: 'ask'
+  scan: true, reasoning: false, attachments: true, destination: 'ask'
 });
 
 function settingsOf(input) {
   const out = {...DEFAULTS};
-  for (const key of ['scan', 'html', 'reasoning', 'attachments']) {
+  for (const key of ['scan', 'reasoning', 'attachments']) {
     if (typeof input?.[key] === 'boolean') out[key] = input[key];
   }
   if (['ask', 'download'].includes(input?.destination)) out.destination = input.destination;

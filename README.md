@@ -1,8 +1,8 @@
-# 回忆匣 · DeepSeek 1.0.2
+# 回忆匣 · DeepSeek 1.0.3
 
-把当前 DeepSeek 对话中可读取的历史与附件带到新窗口，接着已有的要求、决定和进度继续。脚本在浏览器本机生成 ZIP，保留 Markdown、离线阅读页和结构化的对话数据。
+把当前 DeepSeek 对话中可读取的历史与附件带到新窗口，接着已有的要求、决定和进度继续。脚本在浏览器本机生成 ZIP，包含 Markdown 聊天记录、附件和结构化的对话数据。
 
-[下载 DeepSeek 版 ZIP 安装包](deepseek-memory-box-1.0.2.zip?raw=true)
+[下载 DeepSeek 版 ZIP 安装包](deepseek-memory-box-1.0.3.zip?raw=true)
 
 ## 安装和导出
 
@@ -31,4 +31,4 @@
 
 需要 Node.js 22+ 和 Python 3。运行 npm ci 安装开发依赖，npm test 构建并运行测试。运行 npx playwright install chromium 后，可执行 npm run test:browser；也可以用 CHROMIUM_EXECUTABLE 指定本机 Chromium。安装脚本自身无 npm 依赖。
 
-已通过合成数据测试与 Chromium 页面模拟。场景包括虚拟列表、DeepSeek 图片和文档地址、失效链接、保存位置、Blob 文件、本机补入、取消、地址切换和离线阅读。真实登录账户的附件可用性仍需用户验证。网页结构和官方归档的参考资料见 [SOURCES.md](SOURCES.md)。
+已通过合成数据测试与 Chromium 页面模拟。场景包括虚拟列表、DeepSeek 图片和文档地址、失效链接、保存位置、Blob 文件、本机补入、取消、地址切换和离线查看导出报告。真实登录账户的附件可用性仍需用户验证。网页结构和官方归档的参考资料见 [SOURCES.md](SOURCES.md)。

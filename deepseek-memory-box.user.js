@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         回忆匣 · DeepSeek
 // @namespace    memorybox.deepseek
-// @version      1.0.2
-// @description  导出当前 DeepSeek 对话为本地 ZIP，支持离线阅读与上下文接续。
+// @version      1.0.3
+// @description  导出当前 DeepSeek 对话和附件为本地 ZIP，用于备份和上下文接续。
 // @match        https://chat.deepseek.com/*
 // @run-at       document-idle
 // @noframes
@@ -16,7 +16,7 @@
 (() => {
 'use strict';
 
-const VERSION = '1.0.2';
+const VERSION = '1.0.3';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -28,12 +28,12 @@ const htmlEscape = text => String(text).replace(/[&<>"']/g, ch => (
 ));
 
 const DEFAULTS = Object.freeze({
-  scan: true, html: true, reasoning: false, attachments: true, destination: 'ask'
+  scan: true, reasoning: false, attachments: true, destination: 'ask'
 });
 
 function settingsOf(input) {
   const out = {...DEFAULTS};
-  for (const key of ['scan', 'html', 'reasoning', 'attachments']) {
+  for (const key of ['scan', 'reasoning', 'attachments']) {
     if (typeof input?.[key] === 'boolean') out[key] = input[key];
   }
   if (['ask', 'download'].includes(input?.destination)) out.destination = input.destination;
@@ -361,69 +361,56 @@ function markdownText(text) {
     .replace(/([\\\x60*_\[\]])/g, '\\$1');
 }
 
-function formatDOM(root, base, inThought = false) {
-  // HTML is assembled from an allowlist; page-provided attributes and scripts never leave the DOM.
+function markdownFromDOM(root, base, inThought = false) {
   function visit(node) {
-    if (node.nodeType === 3) return {md:markdownText(node.nodeValue), html:htmlEscape(node.nodeValue)};
-    if (node.nodeType !== 1 || ignored(node, inThought)) return {md:'', html:''};
+    if (node.nodeType === 3) return markdownText(node.nodeValue);
+    if (node.nodeType !== 1 || ignored(node, inThought)) return '';
     const tag = node.tagName;
-    if (tag === 'IMG' || (tag === 'A' && node.hasAttribute('download'))) return {md:'', html:''};
-    if (tag === 'BR') return {md:'\n', html:'<br>'};
+    if (tag === 'IMG' || (tag === 'A' && node.hasAttribute('download'))) return '';
+    if (tag === 'BR') return '\n';
     const math = node.matches('.katex,.katex-display') && node.querySelector('annotation[encoding="application/x-tex"]');
     if (math) {
       const latex = math.textContent;
       const display = node.matches('.katex-display');
       const value = (display ? '$$' : '$') + latex + (display ? '$$' : '$');
-      return {md:display ? '\n\n' + value + '\n\n' : value, html:'<span class="math">' + htmlEscape(value) + '</span>'};
+      return display ? '\n\n' + value + '\n\n' : value;
     }
     if (tag === 'PRE') {
       const code = node.querySelector('code') || node;
       const lang = code.getAttribute('data-language') || (code.className || '').toString().match(/\blanguage-([\w+#-]+)/)?.[1] || '';
       const text = domText(code, inThought);
-      return {md:'\n\n' + fenced(text, /^[\w+#.-]{1,40}$/.test(lang) ? lang : '') + '\n\n',
-        html:'<pre><code>' + htmlEscape(text) + '</code></pre>'};
+      return '\n\n' + fenced(text, /^[\w+#.-]{1,40}$/.test(lang) ? lang : '') + '\n\n';
     }
-    if (tag === 'CODE') {
-      const text = domText(node, inThought);
-      return {md:inlineCode(text), html:'<code>' + htmlEscape(text) + '</code>'};
-    }
+    if (tag === 'CODE') return inlineCode(domText(node, inThought));
     if (tag === 'TABLE') {
-      const rows = [...node.querySelectorAll('tr')].map(row => [...row.cells].map(cell => visit(cell).md.trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
+      const rows = [...node.querySelectorAll('tr')].map(row => [...row.cells].map(cell => visit(cell).trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
       const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
       const line = row => '| ' + Array.from({length:width}, (_, i) => row[i] || '').join(' | ') + ' |';
       const grid = rows.length && width ? [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n') : '';
-      return {md:grid ? '\n\n' + grid + '\n\n' : '', html:'<table>' + [...node.childNodes].map(child => visit(child).html).join('') + '</table>'};
+      return grid ? '\n\n' + grid + '\n\n' : '';
     }
-    const parts = [...node.childNodes].map(visit);
-    const md = parts.map(p => p.md).join('');
-    const html = parts.map(p => p.html).join('');
-    if (/^H[1-6]$/.test(tag)) return {md:'\n\n' + '#'.repeat(Number(tag[1])) + ' ' + md.trim() + '\n\n', html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
-    if (tag === 'A') {
-      const url = cleanURL(node.getAttribute('href') || '', base);
-      return {md:url && node.hasAttribute('href') && md.trim() ? '[' + md.trim().replace(/\n/g,' ') + '](<' + url.replace(/[<>]/g, encodeURIComponent) + '>)' : md, html};
-    }
-    if (tag === 'BLOCKQUOTE') return {md:'\n\n' + md.trim().split('\n').map(line => '> ' + line).join('\n') + '\n\n', html:'<blockquote>' + html + '</blockquote>'};
     if (tag === 'OL' || tag === 'UL') {
       const entries = [...node.children].filter(li => li.tagName === 'LI');
       const start = Number(node.getAttribute('start')) || 1;
       const lines = entries.map((li, i) => {
         const bullet = tag === 'OL' ? String(start + i) + '. ' : '- ';
-        return bullet + visit(li).md.trim().split('\n').join('\n' + ' '.repeat(bullet.length));
+        return bullet + visit(li).trim().split('\n').join('\n' + ' '.repeat(bullet.length));
       });
-      return {md:'\n\n' + lines.join('\n') + '\n\n', html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
+      return '\n\n' + lines.join('\n') + '\n\n';
     }
+    const md = [...node.childNodes].map(visit).join('');
+    if (/^H[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + md.trim() + '\n\n';
+    if (tag === 'A') {
+      const url = cleanURL(node.getAttribute('href') || '', base);
+      return url && node.hasAttribute('href') && md.trim() ? '[' + md.trim().replace(/\n/g,' ') + '](<' + url.replace(/[<>]/g, encodeURIComponent) + '>)' : md;
+    }
+    if (tag === 'BLOCKQUOTE') return '\n\n' + md.trim().split('\n').map(line => '> ' + line).join('\n') + '\n\n';
     const marks = {STRONG:'**', B:'**', EM:'*', I:'*', DEL:'~~', S:'~~'};
-    if (marks[tag] && md.trim()) return {md:marks[tag] + md + marks[tag], html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
-    if (tag === 'HR') return {md:'\n\n---\n\n', html:'<hr>'};
-    const safeTags = new Set(['P','DIV','SECTION','LI','THEAD','TBODY','TFOOT','TR','TH','TD','SUP','SUB']);
-    if (safeTags.has(tag)) {
-      const block = ['P','DIV','SECTION'].includes(tag) && md.trim();
-      return {md:block ? '\n\n' + md.trim() + '\n\n' : md, html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
-    }
-    return {md, html};
+    if (Object.hasOwn(marks,tag) && md.trim()) return marks[tag] + md + marks[tag];
+    if (tag === 'HR') return '\n\n---\n\n';
+    return ['P','DIV','SECTION'].includes(tag) && md.trim() ? '\n\n' + md.trim() + '\n\n' : md;
   }
-  const result = visit(root);
-  return {md:result.md.trim(), html:result.html.trim()};
+  return visit(root).trim();
 }
 
 function messageIdentity(node, scope, fallbackIds) {
@@ -493,18 +480,18 @@ function extractPage(doc, win, settings = DEFAULTS, fallbackIds = new WeakMap())
     const reasoning = [];
     for (const thought of thoughts) {
       if (!visible(thought, win)) { hiddenThoughts++; continue; }
-      const content = formatDOM(thought, win.location.href, true);
-      if (content.md) reasoning.push(content);
+      const md = markdownFromDOM(thought, win.location.href, true);
+      if (md) reasoning.push({md});
     }
     if (settings.reasoning && role === 'assistant' && node.querySelector('[aria-expanded="false"][class*="think"],.ds-think-header[aria-expanded="false"]')) hiddenThoughts++;
     const userBody = node.matches('.fbb737a4') ? node : node.querySelector('.fbb737a4') || node;
     const userText = role === 'user' ? domText(userBody) : '';
     const plain = userText.trim() ? userText : '';
-    const formatted = role === 'user'
-      ? {md:plain ? fenced(plain, 'text') : '', html:plain ? '<div class="prompt">' + htmlEscape(plain) + '</div>' : ''}
-      : formatDOM(node, win.location.href);
-    if (formatted.md || resources.length || reasoning.length) {
-      records.push({...identity, node, role, plain, ...formatted, reasoning, resources});
+    const md = role === 'user'
+      ? (plain ? fenced(plain, 'text') : '')
+      : markdownFromDOM(node, win.location.href);
+    if (md || resources.length || reasoning.length) {
+      records.push({...identity, node, role, plain, md, reasoning, resources});
     } else {
       unknown++;
     }
@@ -519,7 +506,6 @@ const MAX_PAGE_FILE = 16 * MiB;
 const MAX_LOCAL_FILE = 256 * MiB;
 const FILE_SERVICE = 'https://files.deepseeksvc.com';
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif|svg)$/i;
-const RASTER = /^image\/(?:png|jpeg|webp|gif|avif|bmp)$/;
 
 function plausibleName(value) {
   const name = String(value || '').trim();
@@ -1139,29 +1125,19 @@ function assetMD(item) {
   return '- [' + name + '](<' + relativeURL(item.path) + '>) · ' + item.source;
 }
 
-function assetHTML(item) {
-  const name = htmlEscape(item.name || '未命名附件');
-  if (!item.path) return '<div class="asset missing">' + name + ' · ' + htmlEscape(explain(item.error)) + '</div>';
-  const path = htmlEscape(relativeURL(item.path));
-  const image = item.kind === 'images' && RASTER.test(item.mime)
-    ? '<img src="' + path + '" alt="' + name + '" loading="lazy">' : '';
-  return '<div class="asset"><a href="' + path + '" download>' + name + '</a> · ' + htmlEscape(item.source) + image + '</div>';
-}
-
 function offlinePage(title, body) {
   return '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">' +
     '<meta name="viewport" content="width=device-width,initial-scale=1">' +
-    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src \'self\' file:; connect-src \'none\'; base-uri \'none\'; form-action \'none\'">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; connect-src \'none\'; base-uri \'none\'; form-action \'none\'">' +
     '<title>' + htmlEscape(title) + '</title><style>' +
-    ':root{color-scheme:light dark;font:16px/1.7 system-ui,sans-serif;color:#1d2939;background:#eef2f6}*{box-sizing:border-box}body{margin:0;padding:32px 16px}main{max-width:900px;margin:auto}h1,h2,p{overflow-wrap:anywhere}h1{line-height:1.28;margin:0 0 18px}h2{font-size:1rem;margin:0 0 8px}article,.card{padding:18px 22px;background:white;border:1px solid #d4e0e9;border-radius:12px;margin:14px 0;overflow-wrap:anywhere}.user{background:#e5f2ff}a{color:#1257a1}.prompt{white-space:pre-wrap}.math{font-family:monospace}pre{padding:12px;background:#f1f4f7;overflow:auto;line-height:1.4}code{font-family:ui-monospace,monospace}table{display:block;overflow:auto;border-collapse:collapse}td,th{padding:4px 8px;border:1px solid #b6c2cc}summary{cursor:pointer}details,.asset{border-top:1px solid #c8d6e0;padding-top:10px;margin-top:12px}.asset img{display:block;max-width:100%;max-height:680px;margin-top:8px}.missing{color:#88541b}.meta{font-size:.88rem;color:#57697e}@media(prefers-color-scheme:dark){:root{color:#e3edf8;background:#151c27}article,.card{background:#1e2a38;border-color:#37475b}.user{background:#233752}.meta{color:#b5c3d1}a{color:#9bc8ff}pre{background:#172330}.missing{color:#efb271}}' +
+    ':root{color-scheme:light dark;font:16px/1.7 system-ui,sans-serif;color:#1d2939;background:#eef2f6}body{margin:0;padding:32px 16px}main{max-width:900px;margin:auto;overflow-wrap:anywhere}h1{line-height:1.28;margin:0 0 18px}.card{padding:18px 22px;background:white;border:1px solid #d4e0e9;border-radius:12px;margin:14px 0}a{color:#1257a1}.meta{font-size:.88rem;color:#57697e}@media(prefers-color-scheme:dark){:root{color:#e3edf8;background:#151c27}.card{background:#1e2a38;border-color:#37475b}.meta{color:#b5c3d1}a{color:#9bc8ff}}' +
     '</style></head><body><main>' + body + '</main></body></html>';
 }
 
-function archiveIndex(report, settings) {
-  const links = [settings.html ? ['聊天记录.html','离线阅读'] : null,
-    ['聊天记录.md','Markdown'], ['对话数据.json','对话数据'],
+function archiveIndex(report) {
+  const links = [['聊天记录.md','聊天记录（Markdown）'], ['对话数据.json','对话数据'],
     ['附件失败清单.json','缺失附件'], ['附件待核实清单.json','附件来源待核实'], ['导出报告.json','导出报告']]
-    .filter(Boolean).map(([path,label]) => '<li><a href="' + relativeURL(path) + '">' + label + '</a></li>').join('');
+    .map(([path,label]) => '<li><a href="' + relativeURL(path) + '">' + label + '</a></li>').join('');
   const warnings = report.coverage.warnings.map(s => '<li>' + htmlEscape(s) + '</li>').join('');
   return offlinePage(report.title,'<p class="meta">回忆匣 · DeepSeek ' + VERSION + '</p><h1>' + htmlEscape(report.title) +
     '</h1><div class="card"><strong>' + report.messages + ' 条消息</strong> · 附件已保存 ' + report.attachments_saved +
@@ -1246,22 +1222,16 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       attachments_excluded:settings.attachments ? 0 : snapshot.records.reduce((count,record) => count + record.resources.length,0)
     };
     const md = ['# ' + markdownText(report.title.replace(/\n/g,' ')),scope];
-    const html = ['<p class="meta"><a href="' + relativeURL('打开我.html') + '">返回导出目录</a></p>',
-      '<h1>' + htmlEscape(report.title) + '</h1>', '<p class="meta">' + htmlEscape(scope) + '</p>'];
     snapshot.records.forEach((record,index) => {
       const number = index + 1, label = titleOfRole(record.role) + ' · ' + number;
       const assets = groups.get(number) || [];
       md.push('## ' + label, record.md);
       if (settings.reasoning && record.reasoning.length) md.push('### 网页可见的思考内容',record.reasoning.map(r => r.md).join('\n\n'));
       if (assets.length) md.push(assets.map(assetMD).join('\n'));
-      html.push('<article class="' + record.role + '"><h2>' + label + '</h2>' + record.html);
-      if (settings.reasoning && record.reasoning.length) html.push('<details><summary>网页可见的思考内容</summary>' + record.reasoning.map(r => r.html).join('') + '</details>');
-      html.push(assets.map(assetHTML).join('') + '</article>');
     });
     await add('聊天记录.md',md.filter(Boolean).join('\n\n') + '\n');
     await add('对话数据.json',jsonText({format:'deepseek-memory-box-dom-v1',title:report.title,coverage:report.coverage,messages}));
-    if (settings.html) await add('聊天记录.html',offlinePage(report.title,html.join('')));
-    await add('打开我.html',archiveIndex(report,settings));
+    await add('打开我.html',archiveIndex(report));
     await add('附件清单.json',jsonText(items));
     await add('附件失败清单.json',jsonText(failures));
     await add('附件待核实清单.json',jsonText(pending));
@@ -1355,7 +1325,7 @@ function mount(doc, win) {
   const fieldset = el('fieldset');
   const checks = {};
   for (const [key,text] of [
-    ['scan','自动扫描长对话'],['html','包含 HTML 离线阅读页'],
+    ['scan','自动扫描长对话'],
     ['reasoning','包含已展开的思考内容'],['attachments','保存可读取的图片与文件']
   ]) {
     const label = el('label');

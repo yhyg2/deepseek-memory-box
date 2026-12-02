@@ -187,6 +187,7 @@ async function launch() {
     checks.push('local diagnostics without reading network');
 
     await click('[data-tab="settings"]');
+    assert.equal(await handle('[data-setting="html"]'),null);
     const selected=page.waitForEvent('filechooser');
     await click('#choose-files');
     await (await selected).setFiles({name:'本机参考.txt',mimeType:'text/plain',buffer:Buffer.from('Synthetic local document')});
@@ -258,7 +259,8 @@ async function launch() {
     assert.deepEqual(errors,[]);
     assert.deepEqual(remote,[]);
 
-    const offlineDir=path.join(qa,'offline-reader');
+    assert.equal(zip.file('聊天记录.html'),null);
+    const offlineDir=path.join(qa,'offline-index');
     for(const [name,entry] of Object.entries(zip.files)) {
       if (entry.dir) continue;
       const file=path.join(offlineDir,name);
@@ -269,13 +271,13 @@ async function launch() {
     const reader=await offline.newPage();
     const readerNetwork=[];
     await offline.route(/^https?:\/\//,r=>{readerNetwork.push(r.request().url());return r.abort();});
-    await reader.goto(pathToFileURL(path.join(offlineDir,'聊天记录.html')).href);
-    assert.equal(await reader.locator('article').count(),messageCount);
-    await reader.locator('.asset img').first().scrollIntoViewIfNeeded();
-    await reader.waitForFunction(()=>[...document.images].every(i=>i.complete&&i.naturalWidth>0),null,{timeout:12000});
+    await reader.goto(pathToFileURL(path.join(offlineDir,'打开我.html')).href);
+    assert.equal(await reader.locator('strong').textContent(),messageCount+' 条消息');
+    const markdownLink=reader.getByRole('link',{name:'聊天记录（Markdown）'});
+    assert.equal(decodeURIComponent(await markdownLink.getAttribute('href')),'聊天记录.md');
     assert.equal(await reader.locator('script').count(),0);
     assert.deepEqual(readerNetwork,[]);
-    checks.push('extracted offline reader shows the embedded image with no HTTP requests');
+    checks.push('extracted index opens locally and links to Markdown without HTTP requests');
     process.stdout.write(JSON.stringify({browser:browser.version(),mode:'synthetic-only',passed:checks.length,checks})+'\n');
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

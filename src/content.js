@@ -95,69 +95,56 @@ function markdownText(text) {
     .replace(/([\\\x60*_\[\]])/g, '\\$1');
 }
 
-function formatDOM(root, base, inThought = false) {
-  // HTML is assembled from an allowlist; page-provided attributes and scripts never leave the DOM.
+function markdownFromDOM(root, base, inThought = false) {
   function visit(node) {
-    if (node.nodeType === 3) return {md:markdownText(node.nodeValue), html:htmlEscape(node.nodeValue)};
-    if (node.nodeType !== 1 || ignored(node, inThought)) return {md:'', html:''};
+    if (node.nodeType === 3) return markdownText(node.nodeValue);
+    if (node.nodeType !== 1 || ignored(node, inThought)) return '';
     const tag = node.tagName;
-    if (tag === 'IMG' || (tag === 'A' && node.hasAttribute('download'))) return {md:'', html:''};
-    if (tag === 'BR') return {md:'\n', html:'<br>'};
+    if (tag === 'IMG' || (tag === 'A' && node.hasAttribute('download'))) return '';
+    if (tag === 'BR') return '\n';
     const math = node.matches('.katex,.katex-display') && node.querySelector('annotation[encoding="application/x-tex"]');
     if (math) {
       const latex = math.textContent;
       const display = node.matches('.katex-display');
       const value = (display ? '$$' : '$') + latex + (display ? '$$' : '$');
-      return {md:display ? '\n\n' + value + '\n\n' : value, html:'<span class="math">' + htmlEscape(value) + '</span>'};
+      return display ? '\n\n' + value + '\n\n' : value;
     }
     if (tag === 'PRE') {
       const code = node.querySelector('code') || node;
       const lang = code.getAttribute('data-language') || (code.className || '').toString().match(/\blanguage-([\w+#-]+)/)?.[1] || '';
       const text = domText(code, inThought);
-      return {md:'\n\n' + fenced(text, /^[\w+#.-]{1,40}$/.test(lang) ? lang : '') + '\n\n',
-        html:'<pre><code>' + htmlEscape(text) + '</code></pre>'};
+      return '\n\n' + fenced(text, /^[\w+#.-]{1,40}$/.test(lang) ? lang : '') + '\n\n';
     }
-    if (tag === 'CODE') {
-      const text = domText(node, inThought);
-      return {md:inlineCode(text), html:'<code>' + htmlEscape(text) + '</code>'};
-    }
+    if (tag === 'CODE') return inlineCode(domText(node, inThought));
     if (tag === 'TABLE') {
-      const rows = [...node.querySelectorAll('tr')].map(row => [...row.cells].map(cell => visit(cell).md.trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
+      const rows = [...node.querySelectorAll('tr')].map(row => [...row.cells].map(cell => visit(cell).trim().replace(/\n+/g, ' ').replace(/\|/g, '\\|')));
       const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
       const line = row => '| ' + Array.from({length:width}, (_, i) => row[i] || '').join(' | ') + ' |';
       const grid = rows.length && width ? [line(rows[0]), line(Array(width).fill('---')), ...rows.slice(1).map(line)].join('\n') : '';
-      return {md:grid ? '\n\n' + grid + '\n\n' : '', html:'<table>' + [...node.childNodes].map(child => visit(child).html).join('') + '</table>'};
+      return grid ? '\n\n' + grid + '\n\n' : '';
     }
-    const parts = [...node.childNodes].map(visit);
-    const md = parts.map(p => p.md).join('');
-    const html = parts.map(p => p.html).join('');
-    if (/^H[1-6]$/.test(tag)) return {md:'\n\n' + '#'.repeat(Number(tag[1])) + ' ' + md.trim() + '\n\n', html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
-    if (tag === 'A') {
-      const url = cleanURL(node.getAttribute('href') || '', base);
-      return {md:url && node.hasAttribute('href') && md.trim() ? '[' + md.trim().replace(/\n/g,' ') + '](<' + url.replace(/[<>]/g, encodeURIComponent) + '>)' : md, html};
-    }
-    if (tag === 'BLOCKQUOTE') return {md:'\n\n' + md.trim().split('\n').map(line => '> ' + line).join('\n') + '\n\n', html:'<blockquote>' + html + '</blockquote>'};
     if (tag === 'OL' || tag === 'UL') {
       const entries = [...node.children].filter(li => li.tagName === 'LI');
       const start = Number(node.getAttribute('start')) || 1;
       const lines = entries.map((li, i) => {
         const bullet = tag === 'OL' ? String(start + i) + '. ' : '- ';
-        return bullet + visit(li).md.trim().split('\n').join('\n' + ' '.repeat(bullet.length));
+        return bullet + visit(li).trim().split('\n').join('\n' + ' '.repeat(bullet.length));
       });
-      return {md:'\n\n' + lines.join('\n') + '\n\n', html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
+      return '\n\n' + lines.join('\n') + '\n\n';
     }
+    const md = [...node.childNodes].map(visit).join('');
+    if (/^H[1-6]$/.test(tag)) return '\n\n' + '#'.repeat(Number(tag[1])) + ' ' + md.trim() + '\n\n';
+    if (tag === 'A') {
+      const url = cleanURL(node.getAttribute('href') || '', base);
+      return url && node.hasAttribute('href') && md.trim() ? '[' + md.trim().replace(/\n/g,' ') + '](<' + url.replace(/[<>]/g, encodeURIComponent) + '>)' : md;
+    }
+    if (tag === 'BLOCKQUOTE') return '\n\n' + md.trim().split('\n').map(line => '> ' + line).join('\n') + '\n\n';
     const marks = {STRONG:'**', B:'**', EM:'*', I:'*', DEL:'~~', S:'~~'};
-    if (marks[tag] && md.trim()) return {md:marks[tag] + md + marks[tag], html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
-    if (tag === 'HR') return {md:'\n\n---\n\n', html:'<hr>'};
-    const safeTags = new Set(['P','DIV','SECTION','LI','THEAD','TBODY','TFOOT','TR','TH','TD','SUP','SUB']);
-    if (safeTags.has(tag)) {
-      const block = ['P','DIV','SECTION'].includes(tag) && md.trim();
-      return {md:block ? '\n\n' + md.trim() + '\n\n' : md, html:'<' + tag.toLowerCase() + '>' + html + '</' + tag.toLowerCase() + '>'};
-    }
-    return {md, html};
+    if (Object.hasOwn(marks,tag) && md.trim()) return marks[tag] + md + marks[tag];
+    if (tag === 'HR') return '\n\n---\n\n';
+    return ['P','DIV','SECTION'].includes(tag) && md.trim() ? '\n\n' + md.trim() + '\n\n' : md;
   }
-  const result = visit(root);
-  return {md:result.md.trim(), html:result.html.trim()};
+  return visit(root).trim();
 }
 
 function messageIdentity(node, scope, fallbackIds) {
@@ -227,18 +214,18 @@ function extractPage(doc, win, settings = DEFAULTS, fallbackIds = new WeakMap())
     const reasoning = [];
     for (const thought of thoughts) {
       if (!visible(thought, win)) { hiddenThoughts++; continue; }
-      const content = formatDOM(thought, win.location.href, true);
-      if (content.md) reasoning.push(content);
+      const md = markdownFromDOM(thought, win.location.href, true);
+      if (md) reasoning.push({md});
     }
     if (settings.reasoning && role === 'assistant' && node.querySelector('[aria-expanded="false"][class*="think"],.ds-think-header[aria-expanded="false"]')) hiddenThoughts++;
     const userBody = node.matches('.fbb737a4') ? node : node.querySelector('.fbb737a4') || node;
     const userText = role === 'user' ? domText(userBody) : '';
     const plain = userText.trim() ? userText : '';
-    const formatted = role === 'user'
-      ? {md:plain ? fenced(plain, 'text') : '', html:plain ? '<div class="prompt">' + htmlEscape(plain) + '</div>' : ''}
-      : formatDOM(node, win.location.href);
-    if (formatted.md || resources.length || reasoning.length) {
-      records.push({...identity, node, role, plain, ...formatted, reasoning, resources});
+    const md = role === 'user'
+      ? (plain ? fenced(plain, 'text') : '')
+      : markdownFromDOM(node, win.location.href);
+    if (md || resources.length || reasoning.length) {
+      records.push({...identity, node, role, plain, md, reasoning, resources});
     } else {
       unknown++;
     }
