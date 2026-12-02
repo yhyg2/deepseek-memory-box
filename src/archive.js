@@ -62,7 +62,7 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
     async close() { guard(); await sink.close(); },
     abort:() => sink.abort?.()
   }, signal);
-  const hashes = [], items = [], byDigest = new Map(), nameCount = new Map();
+  const hashes = [], items = [], byDigest = new Map(), nameCount = new Map(), failureCounts = new Map();
   const selected = settings.attachments ? snapshot.records.flatMap((record,index) => record.resources.map(item => ({item,record,index}))) : [];
   for (const {item} of selected) if (item.name) nameCount.set(item.name, (nameCount.get(item.name) || 0) + 1);
   async function add(path, bytes) { hashes.push(await zip.add(path,bytes)); }
@@ -74,6 +74,13 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       let localIssue = '';
       try { got = await localSupplement(item,localFiles,nameCount,signal); }
       catch (error) { guard(); localIssue = errorCode(error); }
+      guard();
+      if (!got && cached?.bytes && cached.source !== '页面像素副本') got = cached;
+      if (!got && snapshot.readRemote) {
+        const remote = await snapshot.readRemote(record,item);
+        if (remote?.bytes) got = remote;
+        else if (remote?.error) reason = remote.error;
+      }
       guard();
       if (!got && cached?.bytes) got = cached;
       const number = items.length+1;
@@ -91,7 +98,7 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       } else {
         reason = localIssue || reason;
         items.push({...info,status:'missing',error:reason,reason:explain(reason)});
-        log.add('附件未取得',{code:reason});
+        failureCounts.set(reason,(failureCounts.get(reason) || 0) + 1);
       }
       progress({done:number,total:selected.length});
     }
@@ -116,6 +123,7 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
       coverage:snapshot.coverage,messages:messages.length,
       attachments_selected:selected.length,attachments_saved:items.length-failures.length,
       attachments_failed:failures.length,attachments_unverified:pending.length,unique_attachment_files:byDigest.size,
+      attachment_failures_by_reason:Object.fromEntries(failureCounts),
       attachments_excluded:settings.attachments ? 0 : snapshot.records.reduce((count,record) => count + record.resources.length,0)
     };
     const md = ['# ' + markdownText(report.title.replace(/\n/g,' ')),scope];
@@ -139,6 +147,7 @@ async function buildArchive({snapshot, settings, sink, signal, log, localFiles=[
     await add('附件失败清单.json',jsonText(failures));
     await add('附件待核实清单.json',jsonText(pending));
     await add('导出报告.json',jsonText(report));
+    for (const [code,attachments] of failureCounts) log.add('附件未取得',{code,attachments});
     log.add('ZIP 内容已准备',{messages:messages.length,saved:report.attachments_saved,failed:failures.length});
     await add('日志诊断.json',jsonText(log.snapshot()));
     await zip.add('文件校验.json',jsonText({algorithm:'SHA-256',files:hashes}));

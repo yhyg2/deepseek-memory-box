@@ -1,6 +1,7 @@
 const MAX_PAGE_BYTES = 64 * MiB;
 const MAX_PAGE_FILE = 16 * MiB;
 const MAX_LOCAL_FILE = 256 * MiB;
+const FILE_SERVICE = 'https://files.deepseeksvc.com';
 const IMAGE_EXT = /\.(png|jpe?g|webp|gif|avif|bmp|tiff?|heic|heif|svg)$/i;
 const RASTER = /^image\/(?:png|jpeg|webp|gif|avif|bmp)$/;
 
@@ -23,56 +24,116 @@ function shownResource(node, win) {
   return !node.closest(THOUGHT + ',' + AREA_EXCLUSIONS) && visible(node,win);
 }
 
-function discoverAttachments(message, win) {
+function fileServiceURL(value) {
+  if (!value || value.length > 4096) return null;
+  try {
+    const url = new URL(value);
+    if (url.origin !== FILE_SERVICE || url.pathname !== '/api/file' || url.username || url.password || url.hash) return null;
+    const ids = url.searchParams.getAll('file_id');
+    if (ids.length !== 1 || !/^[a-zA-Z0-9_-]{1,160}$/.test(ids[0])) return null;
+    if ([...url.searchParams.keys()].some(key => /^(?:redirect|return|next|target|callback|url)/i.test(key))) return null;
+    return url;
+  } catch { return null; }
+}
+
+function renderedCardFile(card, name) {
+  function read(node) {
+    if (!node) return null;
+    const keys = Object.getOwnPropertyNames(node);
+    const fiberKey = keys.find(key => key.startsWith('__reactFiber$'));
+    if (!fiberKey) return null;
+    let fiber = node[fiberKey];
+    const propsKey = keys.find(key => key.startsWith('__reactProps$'));
+    if (propsKey && fiber?.alternate && fiber.alternate.memoizedProps === node[propsKey]) fiber = fiber.alternate;
+    // Only inspect the components that render this card, never application stores.
+    for (let depth = 0; fiber && depth < 6; depth++, fiber = fiber.return) {
+      const file = fiber.memoizedProps?.file;
+      if (!file || typeof file.id !== 'string' || typeof file.fileName !== 'string' || typeof file.isImage !== 'boolean') continue;
+      if (name && file.fileName.trim() !== name) return null;
+      return file;
+    }
+    return null;
+  }
+  try {
+    const local = read(card);
+    if (local || typeof unsafeWindow === 'undefined') return local;
+    const selector = card.matches(NATIVE_DOCUMENT) ? NATIVE_DOCUMENT : NATIVE_IMAGE;
+    const index = [...card.ownerDocument.querySelectorAll(selector)].indexOf(card);
+    return index < 0 ? null : read(unsafeWindow.document.querySelectorAll(selector)[index]);
+  } catch { return null; }
+}
+
+function cardDownload(card, file) {
+  if (!file || file.status !== 'SUCCESS' || file.auditResult === 'reject' || file.fromShare) return null;
+  if (file.isImage ? file.auditResult !== 'pass' : card.tabIndex !== 0) return null;
+  if (typeof file.signedPath !== 'string') return null;
+  const address = file.signedPath.startsWith('/file?') ? FILE_SERVICE + '/api' + file.signedPath : file.signedPath;
+  const url = fileServiceURL(address);
+  if (!url || url.searchParams.get('file_id') !== file.id.replace(/^file-/, '') || url.searchParams.has('ty')) return null;
+  const image = file.isImage;
+  // Keep the signed query intact. DeepSeek uses p for an image preview and r for a document.
+  return {url:url.href + '&ty=' + (image ? 'p' : 'r'), variant:image ? 'p' : 'r',
+    expectedSize:!image && Number.isSafeInteger(file.fileSize) && file.fileSize >= 0 ? file.fileSize : null};
+}
+
+function discoverAttachments(message, win, capture) {
   const resources = [];
   const covered = new Set();
   const cards = outermost([...message.querySelectorAll(FILE_CARD)]).filter(node => shownResource(node,win));
-  function add(kind, name, element, url, linked) {
-    resources.push({kind, name, element, url, linked, slot:resources.length});
+  const nativeCards = [...message.querySelectorAll(NATIVE_DOCUMENT + ',' + NATIVE_IMAGE)];
+  function add(kind, name, element, link, card) {
+    const nativeIndex = card ? nativeCards.indexOf(card) : -1;
+    const file = capture && nativeIndex >= 0 ? renderedCardFile(card,name) : null;
+    const resourceName = name || plausibleName(file?.fileName);
+    const type = file ? (file.isImage ? 'images' : 'files') : kind;
+    const image = type === 'images' ? element : null;
+    const urls = capture ? [...new Set([link, image?.currentSrc, image?.src].filter(Boolean))] : [];
+    const remote = urls.flatMap(address => {
+      const url = fileServiceURL(address);
+      if (!url) return [];
+      const variant = url.searchParams.get('ty') || '';
+      if (type === 'files' && variant && variant !== 'r') return [];
+      return [{url:url.href, variant, expectedSize:null}];
+    });
+    const download = file ? cardDownload(card,file) : null;
+    if (download) {
+      const existing = remote.find(entry => entry.url === download.url);
+      if (existing) existing.expectedSize = download.expectedSize;
+      else {
+        const thumbnail = remote.findIndex(entry => entry.variant === 't');
+        remote.splice(thumbnail < 0 ? remote.length : thumbnail, 0, download);
+      }
+    }
+    resources.push({kind:type, name:resourceName, element:image, urls, remote, slot:resources.length,
+      ...(nativeIndex >= 0 ? {nativeIndex} : {})});
   }
   for (const card of cards) {
-    const anchor = card.matches('a[href]') ? card : card.querySelector('a[download][href],a[href^="blob:"]');
+    const anchor = card.matches('a[href]') ? card :
+      card.querySelector('a[download][href],a[href^="blob:"],a[href^="' + FILE_SERVICE + '/api/file?"]');
     const img = card.querySelector('img');
-    const name = labelOf(card) || (anchor && labelOf(anchor)) || (img && labelOf(img));
-    const kind = IMAGE_EXT.test(name) || (!name && img) ? 'images' : 'files';
-    const usableImage = kind === 'images' && img && shownResource(img, win) ? img : null;
-    const url = anchor?.href || usableImage?.currentSrc || usableImage?.src || '';
-    add(kind, name, usableImage, url, Boolean(anchor));
+    const officialName = card.querySelector('.e70accd6')?.textContent.trim() || '';
+    const name = (officialName.length <= 155 && !/[\r\n/\\]/.test(officialName) && officialName) ||
+      labelOf(card) || (anchor && labelOf(anchor)) || (img && labelOf(img)) || '';
+    const kind = card.matches(NATIVE_IMAGE) || IMAGE_EXT.test(name) || (!name && img) ? 'images' : 'files';
+    const usableImage = kind === 'images' && img && shownResource(img,win) ? img : null;
+    add(kind, name, usableImage, anchor?.href, card);
     covered.add(card);
   }
   for (const node of message.querySelectorAll('a[download][href],a[href^="blob:"],img')) {
-    if (!shownResource(node,win) || [...covered].some(parent => parent.contains(node))) continue;
+    if (!shownResource(node,win) || node.closest(FILE_CARD) || [...covered].some(parent => parent.contains(node))) continue;
     if (node.tagName === 'IMG') {
       if (node.closest('.ds-icon,.ds-button,[role="button"],[class*="avatar"]')) continue;
       const label = labelOf(node);
-      add('images', label, node, node.currentSrc || node.src || '', false);
+      add('images', label, node, node.closest('a[href]')?.href);
     } else {
       const name = labelOf(node);
       const img = node.querySelector('img');
       const kind = IMAGE_EXT.test(name) || (!name && img) ? 'images' : 'files';
-      add(kind, name, kind === 'images' ? img : null, node.href, true);
+      add(kind, name, kind === 'images' ? img : null, node.href);
       covered.add(node);
     }
   }
-  // Attachment groups without a downloadable link can still expose the file's name.
-  const legacyGroup = message.matches('._8271fc3') ? message : message.querySelector('._8271fc3');
-  if (legacyGroup) {
-    const textBody = legacyGroup.querySelector('.fbb737a4');
-    const leaves = [...legacyGroup.querySelectorAll('[title],span,p')].filter(node => (
-      node !== textBody && !textBody?.contains(node) && !node.contains(textBody)
-      && ![...covered].some(card => card.contains(node))
-      && shownResource(node,win) && !node.closest(UI_CHROME)
-    ));
-    const names = new Set(resources.map(r => r.name).filter(Boolean));
-    for (const leaf of leaves) {
-      const name = plausibleName(leaf.getAttribute('title')) || (!leaf.children.length && plausibleName(leaf.textContent));
-      if (name && !names.has(name)) {
-        names.add(name);
-        add(IMAGE_EXT.test(name) ? 'images' : 'files', name, null, '', false);
-      }
-    }
-    if (!resources.length) add('files', '', null, '', false);
-  }
+  // _8271fc3 is applied to the text bubble beside the file cards.
   return resources;
 }
 
@@ -105,8 +166,8 @@ function inspectAttachment(item, bytes, declared = '') {
   return /^[\w.+-]+\/[\w.+-]+$/.test(declared) ? declared : 'application/octet-stream';
 }
 
-async function readPageBlob(item, win, signal, limit) {
-  const url = new URL(item.url);
+async function readPageBlob(item, address, win, signal, limit) {
+  const url = new URL(address);
   if (url.protocol !== 'blob:' || url.origin !== ORIGIN) return null;
   // A Blob URL only reads bytes already held by this browser.
   const ac = new AbortController();
@@ -126,9 +187,9 @@ async function readPageBlob(item, win, signal, limit) {
   }
 }
 
-function readDataImage(item, win, limit) {
-  if (item.kind !== 'images' || !/^data:image\/[\w.+-]{1,25};base64,/i.test(item.url)) return null;
-  const payload = item.url.slice(item.url.indexOf(',') + 1);
+function readDataImage(item, address, win, limit) {
+  if (item.kind !== 'images' || !/^data:image\/[\w.+-]{1,25};base64,/i.test(address)) return null;
+  const payload = address.slice(address.indexOf(',') + 1);
   if (payload.length > Math.ceil(limit / 3) * 4) throw new ExportError('FILE_TOO_LARGE');
   const bytes = Uint8Array.from(win.atob(payload), ch => ch.charCodeAt(0));
   if (bytes.length > limit) throw new ExportError('FILE_TOO_LARGE');
@@ -159,13 +220,15 @@ async function capturePixels(item, doc, signal, limit) {
 
 async function captureAttachment(item, doc, win, signal, limit) {
   let issue = item.kind === 'images' ? 'IMAGE_INACCESSIBLE' : 'NO_FILE_BYTES';
-  try {
-    const got = item.url?.startsWith('blob:') ? await readPageBlob(item,win,signal,limit)
-      : item.url?.startsWith('data:') ? readDataImage(item,win,limit) : null;
-    if (got) return got;
-  } catch (error) {
-    checkAbort(signal);
-    if (error instanceof ExportError && error.code !== 'CANCELLED') issue = error.code;
+  for (const url of item.urls) {
+    try {
+      const got = url.startsWith('blob:') ? await readPageBlob(item,url,win,signal,limit)
+        : url.startsWith('data:') ? readDataImage(item,url,win,limit) : null;
+      if (got) return got;
+    } catch (error) {
+      checkAbort(signal);
+      if (error instanceof ExportError && error.code !== 'CANCELLED') issue = error.code;
+    }
   }
   if (item.kind === 'images') {
     try {
@@ -179,17 +242,94 @@ async function captureAttachment(item, doc, win, signal, limit) {
   return {error:issue};
 }
 
+function rejectErrorDocument(item, bytes, mime) {
+  const name = item.name || '';
+  const prefix = new TextDecoder().decode(bytes.subarray(0,384)).trimStart();
+  const html = mime === 'text/html' || /^(?:<!doctype html|<html|<head|<body)\b/i.test(prefix);
+  const errorBody = ['application/json','application/problem+json','application/xml','text/xml'].includes(mime);
+  if ((html && !/\.html?$/i.test(name)) || (errorBody && !/\.(json|xml)$/i.test(name))) {
+    throw new ExportError('INVALID_FILE');
+  }
+}
+
+async function readOfficialFile(item, reference, win, signal) {
+  const url = fileServiceURL(reference.url);
+  if (!url) return null;
+  const limit = reference.expectedSize ?? MAX_LOCAL_FILE;
+  if (limit > MAX_LOCAL_FILE) throw new ExportError('FILE_TOO_LARGE');
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal?.addEventListener('abort',abort,{once:true});
+  const timer = setTimeout(abort,12000);
+  try {
+    checkAbort(signal);
+    // The file service may redirect its signed GET to the underlying storage.
+    // The browser applies CORS, and sends no login credentials or page referrer.
+    const response = await win.fetch(url.href, {method:'GET', mode:'cors', credentials:'omit',
+      referrerPolicy:'no-referrer', redirect:'follow', signal:controller.signal});
+    if (response.status !== 200 || (response.url && !response.url.startsWith('https://'))) {
+      await response.body?.cancel?.();
+      throw new ExportError([401,403,404,410].includes(response.status) ? 'FILE_LINK_UNAVAILABLE' : 'FILE_REQUEST_FAILED');
+    }
+    let bytes;
+    try { bytes = await readLimited(response,limit,controller.signal); }
+    catch (error) {
+      if (reference.expectedSize !== null && error instanceof ExportError && error.code === 'FILE_TOO_LARGE') {
+        throw new ExportError('FILE_SIZE_MISMATCH');
+      }
+      throw error;
+    }
+    if (reference.expectedSize !== null && bytes.length !== reference.expectedSize) throw new ExportError('FILE_SIZE_MISMATCH');
+    const declared = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (item.kind === 'files') rejectErrorDocument(item,bytes,declared);
+    const mime = inspectAttachment(item,bytes,declared);
+    const source = item.kind === 'files' ? 'DeepSeek 文件服务' :
+      reference.variant === 't' ? 'DeepSeek 缩略图' : 'DeepSeek 图片预览';
+    return {bytes,mime,source};
+  } catch (error) {
+    checkAbort(signal);
+    if (controller.signal.aborted) throw new ExportError('FILE_READ_TIMEOUT');
+    if (error instanceof ExportError) throw error;
+    throw new ExportError('FILE_REQUEST_FAILED');
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort',abort);
+  }
+}
+
+async function captureOfficialFile(item, sources, win, signal, checkPage) {
+  let issue = '';
+  for (const source of sources || []) {
+    checkPage();
+    try {
+      const got = await readOfficialFile(item,source,win,signal);
+      checkPage();
+      if (got) return got;
+    } catch (error) {
+      checkPage();
+      issue = errorCode(error);
+    }
+  }
+  return issue ? {error:issue} : null;
+}
+
 function resourceKey(record,item) {
+  if (item.nativeIndex !== undefined) return record.key + '/native/' + item.nativeIndex;
   return record.key + '/' + item.slot + '/' + item.kind + '/' + (item.name || '');
 }
 
 async function capturePageFiles(page, context) {
-  const {doc, win, signal, cache, checkPage, settings} = context;
+  const {doc, win, signal, cache, downloads, checkPage, settings} = context;
   if (!settings.attachments) return;
   for (const record of page.records) {
     for (const item of record.resources) {
       checkPage();
       const key = resourceKey(record,item);
+      if (item.remote.length) {
+        const sources = [...item.remote, ...(downloads.get(key) || [])];
+        const seen = new Set();
+        downloads.set(key,sources.filter(({url}) => !seen.has(url) && seen.add(url)).slice(0,3));
+      }
       if (cache.has(key) && (cache.get(key).bytes || cache.get(key).error === 'ATTACHMENT_LIMIT')) continue;
       const remaining = MAX_PAGE_BYTES - context.cachedBytes;
       if (remaining <= 0) {

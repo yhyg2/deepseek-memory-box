@@ -138,8 +138,8 @@ function mount(doc, win) {
     cancel.hidden = !active;
     const events = logger.snapshot().events;
     logText.textContent = events.length ? events.slice(-14).map(e => {
-      const counts = ['messages','steps','saved','failed','unknown'].filter(k => k in e).map(k => ({
-        messages:'消息',steps:'扫描',saved:'已保存',failed:'缺失',unknown:'未识别'
+      const counts = ['messages','steps','attachments','saved','failed','unknown'].filter(k => k in e).map(k => ({
+        messages:'消息',steps:'扫描',attachments:'附件',saved:'已保存',failed:'缺失',unknown:'未识别'
       }[k] + ' ' + e[k])).join('，');
       return [e.event,counts,e.code ? explain(e.code) : ''].filter(Boolean).join(' · ');
     }).join('\n') : '暂无诊断记录。';
@@ -208,7 +208,7 @@ function mount(doc, win) {
         progress:p => tell(p.phase === 'start' ? '正在定位长对话起点…' : '已收集 ' + p.messages + ' 条消息 · 扫描 ' + p.steps + ' 次')});
       tell('正在写入 ZIP…');
       const report = await buildArchive({snapshot,settings:options,sink,signal:ac.signal,log:logger,localFiles:files,
-        progress:p => tell('正在打包附件 ' + p.done + ' / ' + p.total)});
+        progress:p => tell('正在读取并打包附件 ' + p.done + ' / ' + p.total)});
       if (!native) {
         snapshot.checkPage();
         blobDownload(sink.blob(),name,doc);

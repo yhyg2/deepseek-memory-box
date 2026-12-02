@@ -14,12 +14,13 @@ function local(name,text = '%PDF-1.5\n') {
   return {name,type:'application/pdf',size:bytes.length,arrayBuffer:async () => bytes.buffer};
 }
 
-async function exportFixture({markup=html,settings=options({reasoning:true}),localFiles=[]}={}) {
+async function exportFixture({markup=html,settings=options({reasoning:true}),localFiles=[],setup}={}) {
   const d = dom(markup);
   const log = e.makeLogger();
   const sink = e.memorySink();
   try {
     d.window.fetch = () => { throw new Error('Unexpected network request'); };
+    setup?.(d.window);
     const snapshot = await e.collectConversation({doc:d.window.document,win:d.window,settings,log});
     const report = await e.buildArchive({snapshot,settings,sink,log,localFiles});
     const buffer = Buffer.from(await sink.blob().arrayBuffer());
@@ -148,4 +149,108 @@ test('image validation rejects truncated PNG and disguised HTML',()=>{
   assert.equal(e.imageType(png),'image/png');
   assert.equal(e.imageType(png.subarray(0,45)),'');
   assert.throws(()=>e.inspectAttachment({kind:'images',name:'image.jpg'},new TextEncoder().encode('<html>login</html>')),{code:'INVALID_FILE'});
+});
+
+const fileService = 'https://files.deepseeksvc.com/api/file';
+const nativePage = cards => '<main><div class="_9663006" data-message-id="current">' +
+  '<div class="eafda4ae">' + cards + '</div><div class="fbb737a4 _8271fc3">合成消息</div></div></main>';
+const nativeDocument = (id,name,preview=true) => '<div class="_25c7358" id="' + id + '"' +
+  (preview ? ' tabindex="0"' : '') + '><div class="e70accd6">' + name + '</div><span>TXT</span></div>';
+
+function setNativeFile(win, id, name, values={}) {
+  const card = win.document.getElementById(id);
+  card['__reactFiber$fixture'] = {return:{memoizedProps:{file:{
+    id:'file-' + id, fileName:name, isImage:false, status:'SUCCESS',
+    signedPath:'/file?file_id=' + id + '&sig=FAKE%2BVALUE~',
+    fileSize:3, ...values
+  }}}};
+}
+
+test('exports native preview files and images, omitting signed links from exported records',async()=>{
+  const requested=[];
+  const markup=nativePage(nativeDocument('native-doc','笔记.txt') +
+    '<div class="cc804671" id="native-img"><img alt="参考.png" src="' + fileService + '?file_id=native-img&amp;sig=FAKE%2BVALUE~&amp;ty=t"></div>');
+  const {report,json,zip}=await exportFixture({markup,setup(win){
+    setNativeFile(win,'native-doc','笔记.txt');
+    setNativeFile(win,'native-img','参考.png',{isImage:true,auditResult:'pass'});
+    win.fetch=async (address,init)=>{
+      requested.push(address);
+      assert.deepEqual([init.method,init.mode,init.credentials,init.referrerPolicy],['GET','cors','omit','no-referrer']);
+      assert.equal(init.headers,undefined);
+      const url=new globalThis.URL(address);
+      if (url.searchParams.get('file_id') === 'native-doc') return new Response('保',{headers:{'content-type':'text/plain'}});
+      if (url.searchParams.get('ty') === 'p') return new Response(null,{status:403});
+      return new Response(png,{headers:{'content-type':'image/png'}});
+    };
+  }});
+  assert.deepEqual(requested,[
+    fileService + '?file_id=native-doc&sig=FAKE%2BVALUE~&ty=r',
+    fileService + '?file_id=native-img&sig=FAKE%2BVALUE~&ty=p',
+    fileService + '?file_id=native-img&sig=FAKE%2BVALUE~&ty=t'
+  ]);
+  assert.deepEqual([report.messages,report.attachments_selected,report.attachments_saved,report.attachments_failed],[1,2,2,0]);
+  const results=await json('附件清单.json');
+  assert.deepEqual(results.map(x=>[x.name,x.source,x.original_verified]),[
+    ['笔记.txt','DeepSeek 文件服务',false],['参考.png','DeepSeek 缩略图',false]]);
+  assert.equal(await zip.file(results[0].path).async('string'),'保');
+  assert.deepEqual(await zip.file(results[1].path).async('uint8array'),png);
+  for (const path of ['聊天记录.md','聊天记录.html','附件清单.json','对话数据.json','导出报告.json','日志诊断.json']) {
+    assert.doesNotMatch(await zip.file(path).async('string'),/FAKE|file_id|native-doc|native-img/);
+  }
+});
+
+test('filters nonpreviewable and untrusted links, and diagnoses expired and truncated files',async()=>{
+  const hits=[];
+  const markup=nativePage(nativeDocument('expired','过期.txt') + nativeDocument('short','短文件.txt') +
+    nativeDocument('external','拦截.txt') + nativeDocument('no-preview','未开放.xlsx',false) +
+    '<a download="第三方.txt" href="https://outside.invalid/api/file?file_id=outside">第三方</a>');
+  const {report,json}=await exportFixture({markup,setup(win){
+    setNativeFile(win,'expired','过期.txt');
+    setNativeFile(win,'short','短文件.txt',{fileSize:6});
+    setNativeFile(win,'external','拦截.txt',{signedPath:'https://outside.invalid/api/file?file_id=external'});
+    setNativeFile(win,'no-preview','未开放.xlsx');
+    win.fetch=async address=>{
+      const id=new globalThis.URL(address).searchParams.get('file_id');
+      hits.push(id);
+      if (id==='expired') return new Response(null,{status:410});
+      return new Response('abc',{headers:{'content-type':'text/plain'}});
+    };
+  }});
+  assert.deepEqual(hits,['expired','short']);
+  assert.deepEqual((await json('附件失败清单.json')).map(item=>item.error),
+    ['FILE_LINK_UNAVAILABLE','FILE_SIZE_MISMATCH','NO_FILE_BYTES','NO_FILE_BYTES','NO_FILE_BYTES']);
+  assert.deepEqual(report.attachment_failures_by_reason,{FILE_LINK_UNAVAILABLE:1,FILE_SIZE_MISMATCH:1,NO_FILE_BYTES:3});
+});
+
+test('aggregates attachment failures without losing diagnostics on long chats',async()=>{
+  const cards=Array.from({length:151},(_,i)=>nativeDocument('missing-'+i,i+'.txt',false)).join('');
+  const {report,json}=await exportFixture({markup:nativePage(cards)});
+  const {events}=await json('日志诊断.json');
+  assert.equal(report.attachments_failed,151);
+  assert(events.some(event=>event.event==='页面收集完成'));
+  assert.deepEqual(events.filter(event=>event.event==='附件未取得').map(({code,attachments})=>[code,attachments]),[['NO_FILE_BYTES',151]]);
+  const empty=await exportFixture({markup:nativePage('')});
+  assert.equal(empty.report.attachments_selected,0);
+});
+
+test('cancels an in-flight attachment fetch and aborts the archive',async()=>{
+  const d=dom(nativePage(nativeDocument('cancel-doc','取消.txt')));
+  const log=e.makeLogger(), settings=options(), control=new AbortController();
+  let started;
+  const requested=new Promise(resolve=>{started=resolve;});
+  let aborted=false,closed=false;
+  try {
+    setNativeFile(d.window,'cancel-doc','取消.txt');
+    d.window.fetch=(_,opt)=>new Promise((resolve,reject)=>{
+      opt.signal.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});
+      started();
+    });
+    const snapshot=await e.collectConversation({doc:d.window.document,win:d.window,settings,signal:control.signal,log});
+    const sink={async write(){},async close(){closed=true;},async abort(){aborted=true;}};
+    const job=e.buildArchive({snapshot,settings,sink,signal:control.signal,log});
+    await requested;
+    control.abort();
+    await assert.rejects(job,{code:'CANCELLED'});
+    assert.deepEqual([aborted,closed],[true,false]);
+  } finally { d.window.close(); }
 });

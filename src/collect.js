@@ -35,8 +35,11 @@ function mergePage(state, records) {
     const old = state.records.get(record.key);
     const resources = new Map((old?.resources || []).map(item => [resourceKey(record,item),item]));
     for (const item of record.resources) {
-      const {url, element, ...meta} = item;
-      resources.set(resourceKey(record,item), meta);
+      const {urls, remote, element, ...meta} = item;
+      const key = resourceKey(record,item);
+      const previous = resources.get(key);
+      if (previous?.name && meta.name && previous.name !== meta.name) throw new ExportError('VIEW_CHANGED');
+      resources.set(key, {...meta,name:meta.name || previous?.name || ''});
     }
     state.records.set(record.key,{...record,resources:[...resources.values()]});
     if (!positions.has(record.key)) pending.push(record.key);
@@ -88,7 +91,7 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
   if (!initial.records.length) throw new ExportError('NO_MESSAGES');
 
   const state = {records:new Map(),order:[],warnings:new Set()};
-  const assetContext = {doc,win,settings,signal,checkPage,cache:new Map(),cachedBytes:0};
+  const assetContext = {doc,win,settings,signal,checkPage,cache:new Map(),downloads:new Map(),cachedBytes:0};
   const started = Date.now();
   let steps = 0, unknown = 0, hiddenThoughts = 0, traversed = false;
   function status(extra) { progress({messages:state.records.size,steps,...extra}); }
@@ -185,8 +188,10 @@ async function collectConversation({doc, win, settings, signal, progress=()=>{},
   incompleteIndices(records,state.warnings);
   if (hiddenThoughts) state.warnings.add('部分思考内容在网页上处于折叠或未加载状态');
   log?.add('页面收集完成',{messages:records.length,steps,unknown,bytes:assetContext.cachedBytes});
+  if (settings.attachments) log?.add('识别到 DeepSeek 文件地址',{attachments:assetContext.downloads.size});
   const title = conversationTitle(doc,win,records);
-  return {title, records, cache:assetContext.cache, coverage:{
+  const readRemote = (record,item) => captureOfficialFile(item,assetContext.downloads.get(resourceKey(record,item)),win,signal,checkPage);
+  return {title, records, cache:assetContext.cache, readRemote, coverage:{
     mode:scroller ? '网页滚动扫描' : '页面快照', reached_bottom:traversed, steps,
     max_unknown_in_view:unknown, has_virtual_list:initial.virtual, warnings:[...state.warnings]
   }, checkPage};

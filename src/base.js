@@ -1,4 +1,4 @@
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const ORIGIN = 'https://chat.deepseek.com';
 const HOST_ID = 'deepseek-memory-box';
 const SETTINGS_KEY = 'memorybox.deepseek.preferences.v1';
@@ -54,6 +54,10 @@ const MESSAGES = {
   LOCAL_SIZE_MISMATCH: '本机文件读取的字节数与其声明大小不符。',
   IMAGE_INACCESSIBLE: '页面没有可读取的图片字节。可尝试打开图片后手动保存，再补入原文件。',
   NO_FILE_BYTES: '网页未提供可读取的原文件。可以从本机补入。',
+  FILE_LINK_UNAVAILABLE: 'DeepSeek 文件链接已失效或不给予访问。可刷新对话后重试。',
+  FILE_REQUEST_FAILED: 'DeepSeek 文件读取失败，可能是跨域限制或网络异常。',
+  FILE_READ_TIMEOUT: '从 DeepSeek 读取附件超时。',
+  FILE_SIZE_MISMATCH: 'DeepSeek 返回的文件大小与网页显示的不符。',
   ATTACHMENT_LIMIT: '已达到本次页面图片缓存上限。',
   CANNOT_SAVE: '无法保存 ZIP，请核对浏览器权限和目标位置。',
   MEMORY_LIMIT: '浏览器下载模式最多缓存 128 MiB。请改用「每次选择位置」或减少附件。',

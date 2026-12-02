@@ -11,10 +11,13 @@ fs.mkdirSync(qa,{recursive:true});
 const remote = [];
 const checks = [];
 const messageCount = 30;
-const CSP = "default-src 'none'; script-src 'nonce-test'; style-src 'unsafe-inline'; img-src data: blob:; connect-src blob:; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+const fileService = 'https://files.deepseeksvc.com';
+const documentContent = 'Synthetic DeepSeek document';
+const CSP = "default-src 'none'; script-src 'nonce-test'; style-src 'unsafe-inline'; img-src data: blob: " +
+  fileService + "; connect-src blob: " + fileService + "; base-uri 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 
 function scripts() {
-  const prelude = function setup(image,count) {
+  const prelude = function setup(image,count,fileService,docText) {
     window.demoMenus = {};
     window.demoEvents = [];
     window.demoFetches = [];
@@ -36,8 +39,12 @@ function scripts() {
     };
     const fetch = window.fetch;
     window.fetch = (input,opt) => {
-      window.demoFetches.push(String(input).startsWith('blob:') ? 'blob' : 'unexpected');
-      if (!String(input).startsWith('blob:')) throw new Error('Unexpected network');
+      const address = String(input);
+      if (address.startsWith('blob:')) window.demoFetches.push('blob');
+      else if (address.startsWith(fileService + '/api/file?')) {
+        window.demoFetches.push('file');
+        if (opt.credentials !== 'omit' || opt.referrerPolicy !== 'no-referrer') throw new Error('Unsafe file request');
+      } else throw new Error('Unexpected network');
       return fetch.call(window,input,opt);
     };
     const scroller = document.getElementById('scroll'), list = document.getElementById('items');
@@ -79,6 +86,32 @@ function scripts() {
           a.textContent = '生成.txt';
           message.append(a);
         }
+        if (i===4 || i===6) {
+          body.classList.add('_8271fc3');
+          const group = document.createElement('div');
+          group.className = 'eafda4ae';
+          const card = document.createElement('div');
+          if (i===4) {
+            card.className = '_25c7358';
+            card.tabIndex = 0;
+            const label = document.createElement('div');
+            label.className = 'e70accd6';
+            label.textContent = '网页文档.txt';
+            card.append(label);
+            card['__reactFiber$fixture'] = {return:{memoizedProps:{file:{
+              id:'file-browser-doc',fileName:label.textContent,status:'SUCCESS',isImage:false,
+              fileSize:new TextEncoder().encode(docText).length,signedPath:'/file?file_id=browser-doc&sig=FAKE_DOC_LINK'
+            }}}};
+          } else {
+            card.className = 'cc804671';
+            const img = document.createElement('img');
+            img.alt = '网页图片.png';
+            img.src = fileService + '/api/file?file_id=browser-img&sig=FAKE_IMG_LINK&ty=p';
+            card.append(img);
+          }
+          group.append(card);
+          message.insertBefore(group,body);
+        }
         row.append(message);
         rows.push(row);
       }
@@ -88,7 +121,7 @@ function scripts() {
     scroller.scrollTop = scroller.scrollHeight - scroller.clientHeight;
     render();
   };
-  return '(' + prelude.toString() + ')(' + JSON.stringify(IMAGE) + ',' + messageCount + ');\n' + compiled;
+  return '(' + prelude.toString() + ')(...' + JSON.stringify([IMAGE,messageCount,fileService,documentContent]) + ');\n' + compiled;
 }
 
 const fixture = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>DeepSeek 合成对话</title></head><body>' +
@@ -113,9 +146,19 @@ async function launch() {
   const browser=await launch(), errors=[];
   try {
     const context=await browser.newContext({viewport:{width:1150,height:800},acceptDownloads:true,serviceWorkers:'block'});
+    const fileReads=[];
     await context.route('**/*',route=>{
-      if (route.request().url()===URL) return route.fulfill({status:200,contentType:'text/html; charset=utf-8',body:fixture,headers:{'content-security-policy':CSP}});
-      remote.push(route.request().url());
+      const request=route.request();
+      if (request.url()===URL) return route.fulfill({status:200,contentType:'text/html; charset=utf-8',body:fixture,headers:{'content-security-policy':CSP}});
+      const url=new globalThis.URL(request.url());
+      if (url.origin===fileService && url.pathname==='/api/file') {
+        const id=url.searchParams.get('file_id'), variant=url.searchParams.get('ty');
+        const headers={'access-control-allow-origin':'https://chat.deepseek.com'};
+        if (request.resourceType()==='fetch') fileReads.push({id,variant,headers:request.headers()});
+        if (id==='browser-doc' && variant==='r') return route.fulfill({headers,contentType:'text/plain',body:documentContent});
+        if (id==='browser-img' && variant==='p') return route.fulfill({headers,contentType:'image/png',body:Buffer.from(IMAGE,'base64')});
+      }
+      remote.push(request.url());
       return route.abort();
     });
     const page=await context.newPage();
@@ -164,13 +207,20 @@ async function launch() {
     checks.push('picker before scan and all virtual rows in chronological order');
     const saved=await json('附件清单.json');
     assert.deepEqual(saved.map(x=>[x.name,x.status,x.source]),[
-      ['本机参考.txt','saved','本机补入'],['图片.png','saved','页面图片文件'],['生成.txt','saved','页面文件']
+      ['本机参考.txt','saved','本机补入'],['图片.png','saved','页面图片文件'],['生成.txt','saved','页面文件'],
+      ['网页文档.txt','saved','DeepSeek 文件服务'],['网页图片.png','saved','DeepSeek 图片预览']
     ]);
     assert.equal(await zip.file(saved[0].path).async('string'),'Synthetic local document');
     assert.equal(await zip.file(saved[2].path).async('string'),'Synthetic document');
-    assert((await page.evaluate(()=>window.demoFetches)).every(x=>x==='blob'));
+    assert.equal(await zip.file(saved[3].path).async('string'),documentContent);
+    assert.deepEqual(await zip.file(saved[4].path).async('nodebuffer'),Buffer.from(IMAGE,'base64'));
+    assert.deepEqual(await page.evaluate(()=>window.demoFetches),['blob','file','file']);
+    assert.deepEqual(fileReads.map(({id,variant})=>[id,variant]),[['browser-doc','r'],['browser-img','p']]);
+    assert(fileReads.every(({headers})=>!headers.referer && !headers.authorization && !headers.cookie));
+    assert.doesNotMatch(await zip.file('附件清单.json').async('string'),/FAKE_.*_LINK/);
     fs.writeFileSync(path.join(qa,'browser-fixture.zip'),bytes);
     checks.push('local supplement, embedded image and page blob file saved');
+    checks.push('cross-origin DeepSeek image and native document saved from earlier virtual rows');
 
     await page.waitForFunction(()=>{const s=document.getElementById('scroll');return s.scrollTop >= s.scrollHeight-s.clientHeight-2;});
     await page.evaluate(()=>window.demoFile=null);

@@ -5,7 +5,10 @@ const ROOTS = '.ds-message,' + USERS + ',' + ASSISTANTS;
 const VIRTUAL = '.ds-virtual-list-visible-items';
 const THOUGHT = '.ds-think-content,.ds-reasoning,[data-role="reasoning"],[data-message-type="reasoning"]';
 const AREA_EXCLUSIONS = 'nav,aside,header,[role="navigation"],[role="complementary"],dialog,[role="dialog"],[role="menu"],[role="listbox"],#' + HOST_ID;
-const FILE_CARD = '[data-file-name],[data-attachment-name],.ds-file-card,.ds-file-block';
+const NATIVE_FILES = '.eafda4ae';
+const NATIVE_DOCUMENT = NATIVE_FILES + ' ._25c7358';
+const NATIVE_IMAGE = NATIVE_FILES + ' .cc804671';
+const FILE_CARD = '[data-file-name],[data-attachment-name],.ds-file-card,.ds-file-block,' + NATIVE_DOCUMENT + ',' + NATIVE_IMAGE;
 const UI_CHROME = 'script,style,template,noscript,button,textarea,input,select,svg,[role="button"],.ds-button,.ds-icon,.ds-think-header,.ds-codeblock--header,[data-code-header],[class*="message-actions"],[class*="message-feedback"],[contenteditable="true"]';
 const STREAMING = '[data-is-streaming="true"],[aria-label="停止生成"],[aria-label="停止回答"],[aria-label="Stop generating"],[aria-label="Stop response"]';
 const FILE_NAME_PATTERN = /^[^\r\n/\\<>:"|?*]{1,140}\.[a-z0-9]{1,10}$/i;
@@ -219,7 +222,7 @@ function extractPage(doc, win, settings = DEFAULTS, fallbackIds = new WeakMap())
       unknown++;
     }
     identities.add(identity.key);
-    const resources = discoverAttachments(node, win);
+    const resources = discoverAttachments(node, win, settings.attachments);
     const thoughts = settings.reasoning && role === 'assistant' ? outermost([...node.querySelectorAll(THOUGHT)]) : [];
     const reasoning = [];
     for (const thought of thoughts) {
