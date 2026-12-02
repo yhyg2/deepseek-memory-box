@@ -1,0 +1,12 @@
+{
+  "name": "deepseek-memory-box",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "build": "python3 build.py",
+    "test": "python3 build.py && node --test tests/*.test.cjs",
+    "test:browser": "python3 build.py && node tests/browser.cjs"
+  },
+  "engines": {"node": ">=22"},
+  "devDependencies": {"jsdom": "26.1.0", "jszip": "3.10.1", "playwright": "1.62.1"}
+}

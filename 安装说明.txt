@@ -1,0 +1,12 @@
+回忆匣 · DeepSeek 1.0.0
+
+1. 解压本安装包。
+2. 在脚本猫或 Tampermonkey 中导入 deepseek-memory-box.user.js。
+3. 刷新 https://chat.deepseek.com/，打开要备份的对话。
+4. 等 DeepSeek 生成结束，点击右下角「回忆匣 → 导出当前对话 ZIP」。
+5. 解压导出的 ZIP，打开「打开我.html」。接续上下文可使用「聊天记录.md」和所需附件。
+
+入口未显示时，查看脚本管理器菜单「显示回忆匣 · DeepSeek」。
+长对话会自动扫描。扫描时保留当前标签页和对话。
+无法从网页取得的附件列入缺失清单，可在设置中选本机文件补入。
+详细说明见 README.md。
